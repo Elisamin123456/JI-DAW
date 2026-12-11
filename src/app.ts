@@ -350,6 +350,7 @@ function selectOnly(id: string | null): void {
 function effectiveTool(): 'pen' | 'select' | 'text' { return controlHeld ? 'select' : activeTool }
 function updateToolUi(clearSelectionOnExit = true): void {
   const tool = effectiveTool()
+  $('#piano-view').classList.toggle('ctrl-held', controlHeld)
   if (clearSelectionOnExit && pianoCanvas.dataset.tool === 'select' && tool !== 'select') {
     selectOnly(null); selectionBox = null; renderPiano()
   }
@@ -357,6 +358,11 @@ function updateToolUi(clearSelectionOnExit = true): void {
   $('#tool-select').classList.toggle('active', tool === 'select')
   $('#tool-text').classList.toggle('active', tool === 'text')
   pianoCanvas.dataset.tool = tool
+}
+function setControlHeld(held: boolean): void {
+  if (controlHeld === held) return
+  controlHeld = held
+  updateToolUi(false)
 }
 function serialize(): string { return JSON.stringify(project, null, 2) }
 
@@ -1425,10 +1431,11 @@ $('#signature-select').addEventListener('change', () => { checkpoint(); project.
 $('#snap-select').addEventListener('change', () => { checkpoint(); project.snap = Number($('#snap-select').value); renderPiano(); commit() })
 
 document.addEventListener('keydown', event => {
+  setControlHeld(event.key === 'Control' || event.ctrlKey)
   if (tutorialIndex >= 0 && event.key === 'ArrowRight') { event.preventDefault(); tutorialIndex === TUTORIAL_STEPS.length - 1 ? closeTutorial() : showTutorialStep(tutorialIndex + 1); return }
   if (tutorialIndex >= 0 && event.key === 'ArrowLeft') { event.preventDefault(); showTutorialStep(tutorialIndex - 1); return }
   if (tutorialIndex >= 0 && event.key === 'Escape') { event.preventDefault(); closeTutorial(); return }
-  if (event.key === 'Control') { controlHeld = true; updateToolUi(); return }
+  if (event.key === 'Control') return
   const editing = ['INPUT', 'SELECT'].includes((event.target as HTMLElement).tagName) || (event.target as HTMLElement).isContentEditable
   if (event.key === 'Escape') { closePopups(true); return }
   if (editing) return
@@ -1445,8 +1452,9 @@ document.addEventListener('keydown', event => {
   if (event.ctrlKey && event.key.toLowerCase() === 'o') { event.preventDefault(); openProject() }
   if (event.ctrlKey && event.key.toLowerCase() === 'z') { event.preventDefault(); event.shiftKey ? redo() : undo() }
 })
-document.addEventListener('keyup', event => { if (event.key === 'Control') { controlHeld = false; updateToolUi(false) } })
-window.addEventListener('blur', () => { controlHeld = false; updateToolUi(false) })
+document.addEventListener('keyup', event => setControlHeld(event.ctrlKey))
+window.addEventListener('blur', () => setControlHeld(false))
+document.addEventListener('visibilitychange', () => { if (document.hidden) setControlHeld(false) })
 new ResizeObserver(() => repositionOpenNoteMenu()).observe($('#root-menu'))
 new ResizeObserver(() => repositionOpenNoteMenu()).observe($('#note-menu'))
 window.addEventListener('resize', () => { renderPiano(); repositionOpenNoteMenu(); positionTutorialStep() })

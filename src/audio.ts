@@ -70,6 +70,7 @@ interface LoadedFont {
 interface ExactSF2Player extends SF2Player {
   noteOnExact: (key: number, pitch: number, velocity?: number, time?: number) => number
   noteOffVoice: (voiceId: number, time?: number) => void
+  allSoundOff: (time?: number) => void
 }
 function validateSf2(bytes: Uint8Array): void {
   if (bytes.byteLength < 12) throw new Error('SF2 文件不完整')
@@ -99,6 +100,7 @@ export class AudioEngine {
   private nextScheduleBeat = 0
   private nextScheduleTime = 0
   private includeInitialOverlaps = false
+  private playbackGeneration = 0
   private frame = 0
   private project: JiProject | null = null
   private contextStart = 0
@@ -410,10 +412,17 @@ export class AudioEngine {
 
   async play(project: JiProject, fromBeat: number, onPosition: (beat: number) => void, onEnded: () => void): Promise<void> {
     this.stop(false)
-    await this.resume()
+    const generation = this.playbackGeneration
+    try { await this.resume() }
+    catch (error) {
+      if (generation !== this.playbackGeneration) return
+      throw error
+    }
+    if (generation !== this.playbackGeneration) return
     await Promise.all(project.tracks.map(track => track.instrument.kind === 'builtin' && track.instrument.builtinId
       ? this.ensureBuiltin(track.instrument.builtinId).catch(() => undefined)
       : Promise.resolve()))
+    if (generation !== this.playbackGeneration) return
     this.project = project
     this.onPosition = onPosition
     this.onEnded = onEnded
@@ -439,11 +448,13 @@ export class AudioEngine {
   }
 
   stop(releaseCallback = true): void {
+    this.playbackGeneration++
     if (this.schedulerTimer !== null) { window.clearTimeout(this.schedulerTimer); this.schedulerTimer = null }
     cancelAnimationFrame(this.frame)
-    for (const font of this.fonts.values()) font.player.allNotesOff()
+    for (const font of this.fonts.values()) font.player.allSoundOff()
     for (const source of this.activeSources) {
       try { source.stop() } catch { /* already stopped */ }
+      source.disconnect()
     }
     this.activeSources.clear()
     const wasPlaying = this.playing

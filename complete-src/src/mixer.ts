@@ -1,3 +1,4 @@
+import { DRUM_VOICES } from './drums'
 import type { DrumVoiceId, Track } from './types'
 
 const limit = (value: unknown, fallback: number, min: number, max: number) => {
@@ -10,7 +11,11 @@ export function eqSettings(track: Pick<Track, 'eq'>) {
 export function reverbSettings(track: Pick<Track, 'reverb'>) {
   return { mix: limit(track.reverb?.mix, 0, 0, .6), decay: limit(track.reverb?.decay, 1.6, .2, 4) }
 }
-export function drumLevel(track: Track, id: DrumVoiceId): number { return limit(track.drumVolumes?.[id], 1, 0, 2) }
+const LEGACY_DRUM_IDS = new Map(DRUM_VOICES.map(voice => [`midi-${voice.midi}` as DrumVoiceId, voice.id]))
+export function drumLevel(track: Track, id: DrumVoiceId): number {
+  const legacyId = track.instrument?.kind === 'sf2' ? LEGACY_DRUM_IDS.get(id) : undefined
+  return limit(track.drumVolumes?.[id] ?? (legacyId ? track.drumVolumes?.[legacyId] : undefined), 1, 0, 2)
+}
 export function levelText(level: number): string { return level <= 0 ? '−∞ dB' : `${(20 * Math.log10(level)).toFixed(1)} dB` }
 
 // A deterministic stereo room: sparse early reflections, followed by a damped,

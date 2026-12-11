@@ -1,16 +1,72 @@
 diff --git a/node_modules/@gwegash/sf2-player/dist/index.js b/node_modules/@gwegash/sf2-player/dist/index.js
+index 27c382f..5a6c7e3 100644
 --- a/node_modules/@gwegash/sf2-player/dist/index.js
 +++ b/node_modules/@gwegash/sf2-player/dist/index.js
-@@ -470,7 +470,7 @@
+@@ -416,6 +416,46 @@ var modEnvelopeOf = (gens, key) => {
+     release: timecentsToSeconds(signedGen(gens, GEN.releaseModEnv))
+   };
+ };
++var envelopeValueAt = (age, env, initial, peak, sustain, exponential) => {
++  const attackEnd = env.delay + env.attack;
++  const decayStart = attackEnd + env.hold;
++  if (age < env.delay) return initial;
++  if (age < attackEnd) return initial + (peak - initial) * (age - env.delay) / env.attack;
++  if (age <= decayStart || env.decay === 0) return peak;
++  const progress = Math.min(1, (age - decayStart) / env.decay);
++  return exponential ? peak * (sustain / peak) ** progress : peak + (sustain - peak) * progress;
++};
++// Integrate the same k-rate detune used by AudioBufferSourceNode.
++var detunedPlaybackTime = (elapsed, sampleRate, pitchAt) => {
++  const elapsedFrames = Math.round(elapsed * sampleRate);
++  const quantum = 128;
++  // A resumed offline context starts on the same quantum boundary as the original.
++  const firstFrame = elapsedFrames - Math.ceil(elapsedFrames / quantum) * quantum;
++  let frames = 0;
++  for (let frame = firstFrame; frame < elapsedFrames; frame += quantum) {
++    const detune = frame < 0 ? 0 : pitchAt(frame / sampleRate);
++    frames += (quantum + Math.min(0, frame)) * 2 ** (detune / 1200);
++  }
++  return frames / sampleRate;
++};
++// Resume an SF2 automation curve at the original note age.
++var resumeEnvelope = (param, time, elapsed, env, initial, peak, sustain, exponential) => {
++  const attackEnd = env.delay + env.attack;
++  const decayStart = attackEnd + env.hold;
++  const decayEnd = decayStart + env.decay;
++  const value = envelopeValueAt(elapsed, env, initial, peak, sustain, exponential);
++  if (param) {
++    param.setValueAtTime(value, time);
++    if (env.delay > elapsed) param.setValueAtTime(env.attack > 0 ? initial : peak, time + env.delay - elapsed);
++    if (attackEnd > elapsed && env.attack > 0) param.linearRampToValueAtTime(peak, time + attackEnd - elapsed);
++    if (decayEnd > elapsed && env.decay > 0 && sustain !== peak) {
++      if (decayStart > elapsed) param.setValueAtTime(peak, time + decayStart - elapsed);
++      if (exponential) param.exponentialRampToValueAtTime(sustain, time + decayEnd - elapsed);
++      else param.linearRampToValueAtTime(sustain, time + decayEnd - elapsed);
++    }
++  }
++  return value;
++};
+ var scheduleVolumeEnvelope = (gain, at, level, env) => {
+   const peak = Math.max(level, SILENCE);
+   const attackStart = at + env.delay;
+@@ -470,7 +510,7 @@ var decodeSample = (context, sf, sampleId) => {
    return buffer;
  };
  var startVoice = (options) => {
 -  const { context, destination, buffer, sample, region, note, velocity, time } = options;
-+  const { context, destination, buffer, sample, region, note, pitch = note, voiceId = 0, velocity, time } = options;
++  const { context, destination, buffer, sample, region, note, pitch = note, voiceId = 0, velocity, time, elapsed = 0, heldSeconds = Infinity } = options;
    const forcedKey = signedGen(region.gens, GEN.keynum);
    const forcedVel = signedGen(region.gens, GEN.velocity);
    const key = forcedKey >= 0 ? forcedKey : note;
-@@ -497,7 +497,7 @@
+@@ -485,6 +525,7 @@ var startVoice = (options) => {
+   const modLfoToVolume = signedGen(gens, GEN.modLfoToVolume);
+   const vibLfoToPitch = signedGen(gens, GEN.vibLfoToPitch);
+   const gain = context.createGain();
++  const stopGain = context.createGain();
+   const panner = context.createStereoPanner();
+   panner.pan.value = Math.min(Math.max(signedGen(gens, GEN.pan) / 500, -1), 1);
+   const cutoffCents = signedGen(gens, GEN.initialFilterFc);
+@@ -497,7 +538,7 @@ var startVoice = (options) => {
    }
    const source = context.createBufferSource();
    source.buffer = buffer;
@@ -19,8 +75,183 @@ diff --git a/node_modules/@gwegash/sf2-player/dist/index.js b/node_modules/@gweg
    const rate = context.sampleRate;
    const startAt = sampleAddress(gens, sample.start, GEN.startAddrsOffset, GEN.startAddrsCoarseOffset, sample);
    const endAt = sampleAddress(gens, sample.end, GEN.endAddrsOffset, GEN.endAddrsCoarseOffset, sample);
-@@ -575,6 +575,8 @@
+@@ -507,36 +548,89 @@ var startVoice = (options) => {
+     source.loopStart = (sampleAddress(gens, sample.startLoop, GEN.startLoopAddrsOffset, GEN.startLoopAddrsCoarseOffset, sample) - sample.start) / rate;
+     source.loopEnd = (sampleAddress(gens, sample.endLoop, GEN.endLoopAddrsOffset, GEN.endLoopAddrsCoarseOffset, sample) - sample.start) / rate;
+   }
++  const offset = (startAt - sample.start) / rate;
++  const bufferSeconds = (endAt - startAt) / rate;
++  const modEnv = modEnvToPitch !== 0 || modEnvToFilter !== 0 ? modEnvelopeOf(gens, key) : void 0;
++  const pitchModulated = modEnvToPitch !== 0 || modLfoToPitch !== 0 || vibLfoToPitch !== 0;
++  const modValueAt = (age, depth) => envelopeValueAt(age, modEnv, 0, depth, depth * modEnv.sustain, false);
++  const modRelease = Math.max(modEnv?.release ?? 0, MIN_FADE);
++  const releasedLevel = (level, age) => level * Math.max(0, 1 - age / modRelease);
++  let playbackTime = elapsed;
++  if (elapsed > 0 && pitchModulated) {
++    const pitchLfo = (freqOper, delayOper, depth) => {
++      const angularFrequency = 2 * Math.PI * centsToHz(signedGen(gens, freqOper));
++      const delay = timecentsToSeconds(signedGen(gens, delayOper));
++      return (age) => depth && age > delay ? depth * Math.sin((age - delay) * angularFrequency) : 0;
++    };
++    const modPitch = pitchLfo(GEN.freqModLFO, GEN.delayModLFO, modLfoToPitch);
++    const vibPitch = pitchLfo(GEN.freqVibLFO, GEN.delayVibLFO, vibLfoToPitch);
++    const envelopePitch = (age) => {
++      if (!modEnvToPitch) return 0;
++      const level = modValueAt(Math.min(age, heldSeconds), modEnvToPitch);
++      return releasedLevel(level, Math.max(0, age - heldSeconds));
++    };
++    playbackTime = detunedPlaybackTime(elapsed, rate, (age) => envelopePitch(age) + modPitch(age) + vibPitch(age));
++  }
++  let position = offset + playbackTime * source.playbackRate.value;
++  if (looping && elapsed > 0 && source.loopEnd > source.loopStart && position >= source.loopEnd) {
++    position = source.loopStart + (position - source.loopStart) % (source.loopEnd - source.loopStart);
++  }
++  const remaining = offset + bufferSeconds - position;
++  const release = Math.max(env.release, MIN_FADE);
++  const releaseAge = elapsed - heldSeconds;
++  if ((!looping && remaining <= 0) || releaseAge >= release) return;
+   source.connect(filter ?? gain);
+   filter?.connect(gain);
+   gain.connect(panner);
+-  panner.connect(destination);
+-  scheduleVolumeEnvelope(gain.gain, time, peak, env);
+-  const offset = (startAt - sample.start) / rate;
+-  const bufferSeconds = (endAt - startAt) / rate;
+-  if (looping) source.start(time, offset);
+-  else source.start(time, offset, bufferSeconds);
+-  let endsAt = looping ? Infinity : time + bufferSeconds / source.playbackRate.value;
++  panner.connect(stopGain);
++  stopGain.connect(destination);
++  const peakLevel = Math.max(peak, SILENCE), sustainLevel = Math.max(peak * env.sustain, SILENCE);
++  if (!elapsed) scheduleVolumeEnvelope(gain.gain, time, peak, env);
++  else if (releaseAge > 0) {
++    const levelAtRelease = resumeEnvelope(null, time, heldSeconds, env, SILENCE, peakLevel, sustainLevel, true);
++    gain.gain.setValueAtTime(SILENCE + (levelAtRelease - SILENCE) * Math.exp(-5 * releaseAge / release), time);
++    gain.gain.setTargetAtTime(SILENCE, time, release / 5);
++  } else resumeEnvelope(gain.gain, time, elapsed, env, SILENCE, peakLevel, sustainLevel, true);
++  if (looping) source.start(time, position);
++  else source.start(time, position, remaining);
++  // Pitch modulation can extend the sample. Let onended determine its natural end.
++  let endsAt = looping || pitchModulated ? Infinity : time + remaining / source.playbackRate.value;
++  if (releaseAge > 0 && time + release - releaseAge < endsAt) {
++    endsAt = time + release - releaseAge;
++    source.stop(endsAt);
++  }
+   const modulated = [];
+-  const modEnv = modEnvToPitch !== 0 || modEnvToFilter !== 0 ? modEnvelopeOf(gens, key) : void 0;
+   if (modEnv) {
+-    if (modEnvToPitch !== 0) modulated.push(source.detune);
+-    if (modEnvToFilter !== 0 && filter) modulated.push(filter.detune);
+-    if (modEnvToPitch !== 0) scheduleModEnvelope(source.detune, time, modEnvToPitch, modEnv);
+-    if (modEnvToFilter !== 0 && filter) {
+-      scheduleModEnvelope(filter.detune, time, modEnvToFilter, modEnv);
+-    }
++    const schedule = (param, depth) => {
++      const releaseAt = releaseAge > 0 ? time - releaseAge : Infinity;
++      const releaseLevel = releaseAge > 0 ? modValueAt(heldSeconds, depth) : 0;
++      modulated.push({ param, depth, releaseAt, releaseLevel });
++      if (!elapsed) scheduleModEnvelope(param, time, depth, modEnv);
++      else if (releaseAge > 0) {
++        const remaining = modRelease - releaseAge;
++        param.setValueAtTime(releasedLevel(releaseLevel, releaseAge), time);
++        if (remaining > 0) param.linearRampToValueAtTime(0, time + remaining);
++      } else resumeEnvelope(param, time, elapsed, modEnv, 0, depth, depth * modEnv.sustain, false);
++    };
++    if (modEnvToPitch !== 0) schedule(source.detune, modEnvToPitch);
++    if (modEnvToFilter !== 0 && filter) schedule(filter.detune, modEnvToFilter);
+   }
+   const oscillators = [];
+   const gains = [];
+   const startLfo = (freqOper, delayOper, targets) => {
+     const live = targets.filter((t) => t.depth !== 0);
+     if (live.length === 0) return;
+-    const startsAt = time + timecentsToSeconds(signedGen(gens, delayOper));
++    const delay = timecentsToSeconds(signedGen(gens, delayOper));
++    const startsAt = time + Math.max(0, delay - elapsed);
+     if (startsAt >= endsAt) return;
+     const osc = context.createOscillator();
+     osc.type = "sine";
+     osc.frequency.value = centsToHz(signedGen(gens, freqOper));
++    if (elapsed > delay) {
++      const phase = 2 * Math.PI * (((elapsed - delay) * osc.frequency.value) % 1);
++      const real = new Float32Array([0, Math.sin(phase)]), imag = new Float32Array([0, Math.cos(phase)]);
++      osc.setPeriodicWave(context.createPeriodicWave(real, imag, { disableNormalization: true }));
++    }
+     for (const target of live) {
+       const depth = context.createGain();
+       depth.gain.value = target.depth;
+@@ -562,32 +656,80 @@ var startVoice = (options) => {
+     if (until >= endsAt) return endsAt;
+     holdValueAt(gain.gain, from);
+     gain.gain.setTargetAtTime(SILENCE, from, Math.max(seconds, MIN_FADE) / 5);
+-    if (modEnv) {
+-      for (const param of modulated) {
+-        holdValueAt(param, from);
+-        param.linearRampToValueAtTime(0, from + Math.max(modEnv.release, MIN_FADE));
+-      }
++    for (const target of modulated) {
++      const { param, depth, releaseAt, releaseLevel } = target;
++      const level = from >= releaseAt
++        ? releasedLevel(releaseLevel, from - releaseAt)
++        : modValueAt(elapsed + from - time, depth);
++      holdValueAt(param, from);
++      // Anchor the ramp at Note Off so it cannot change the held detune.
++      param.setValueAtTime(level, from);
++      param.linearRampToValueAtTime(0, from + modRelease);
++      target.releaseAt = from;
++      target.releaseLevel = level;
+     }
+     source.stop(until);
+     for (const osc of oscillators) osc.stop(until);
+     endsAt = until;
+     return until;
    };
++  const stopNode = (node, at) => {
++    try { node.stop(at); } catch { /* already stopped */ }
++  };
++  let onEnded;
++  const finish = () => {
++    source.onended = null;
++    source.disconnect();
++    filter?.disconnect();
++    gain.disconnect();
++    panner.disconnect();
++    stopGain.disconnect();
++    for (const osc of oscillators) {
++      stopNode(osc, context.currentTime);
++      osc.disconnect();
++    }
++    for (const g of gains) g.disconnect();
++    onEnded?.();
++  };
++  let silenceAt = Infinity;
++  const silence = (at) => {
++    if (at >= endsAt || at >= silenceAt) return;
++    silenceAt = at;
++    const pending = time > at;
++    const until = pending ? at : Math.min(at + MIN_FADE, endsAt);
++    const params = [
++      gain.gain, source.playbackRate, source.detune, panner.pan,
++      ...filter ? [filter.frequency, filter.detune, filter.Q, filter.gain] : [],
++      ...oscillators.flatMap((osc) => [osc.frequency, osc.detune]),
++      ...gains.map((g) => g.gain)
++    ];
++    if (pending) {
++      for (const param of params) param.cancelScheduledValues(0);
++      stopGain.gain.cancelScheduledValues(0);
++      gain.gain.value = stopGain.gain.value = 0;
++    } else {
++      for (const param of params) holdValueAt(param, at);
++      // The stop envelope follows the modulated gain, so tremolo fades to zero too.
++      stopGain.gain.cancelScheduledValues(at);
++      stopGain.gain.setValueAtTime(1, at);
++      stopGain.gain.linearRampToValueAtTime(0, until);
++    }
++    stopNode(source, until);
++    for (const osc of oscillators) stopNode(osc, until);
++    endsAt = until;
++    if (pending) finish();
++  };
    return {
      note,
 +    voiceId,
@@ -28,7 +259,23 @@ diff --git a/node_modules/@gwegash/sf2-player/dist/index.js b/node_modules/@gweg
      exclusiveClass: wordGen(gens, GEN.exclusiveClass),
      release: (at) => fadeOut(at, Math.max(env.release, MIN_FADE)),
      cut: (at) => fadeOut(at, MIN_FADE),
-@@ -615,15 +617,16 @@
++    silence,
+     onEnded: (fn) => {
+-      source.onended = () => {
+-        source.disconnect();
+-        filter?.disconnect();
+-        gain.disconnect();
+-        panner.disconnect();
+-        for (const osc of oscillators) osc.disconnect();
+-        for (const g of gains) g.disconnect();
+-        fn();
+-      };
++      onEnded = fn;
++      source.onended = finish;
+     }
+   };
+ };
+@@ -615,15 +757,18 @@ var programsOf = (sf) => {
      presetIndices: ordered.map(({ presetIndex }) => presetIndex)
    };
  };
@@ -45,17 +292,19 @@ diff --git a/node_modules/@gwegash/sf2-player/dist/index.js b/node_modules/@gweg
 +  const buffers = shared?.sampleRate === context.sampleRate ? shared.buffers : new Map();
 +  const regions = shared?.regions ?? new Map();
    let voices = [];
++  // The scheduling window can prune or steal a voice before it has actually ended.
++  const liveVoices = new Set();
 +  let nextVoiceId = 1;
    let current = first;
    let disposed = false;
    const bufferFor = (sampleId) => {
-@@ -638,20 +641,25 @@
+@@ -638,40 +783,61 @@ var createSF2Player = async (context, source) => {
      return built;
    };
    const at = (time) => Math.max(time ?? context.currentTime, 0);
 -  const noteOn = (note, velocity = 100, time) => {
 -    if (disposed) return;
-+  const noteOnExact = (note, pitch, velocity = 100, time, destination = output) => {
++  const noteOnExact = (note, pitch, velocity = 100, time, destination = output, elapsed = 0, heldSeconds = Infinity) => {
 +    const voiceId = nextVoiceId++;
 +    if (disposed) return voiceId;
      const when = at(time);
@@ -64,7 +313,6 @@ diff --git a/node_modules/@gwegash/sf2-player/dist/index.js b/node_modules/@gweg
        const sample = sf.samples[region.sampleId];
        const buffer = bufferFor(region.sampleId);
        if (!sample || !buffer) continue;
-+      while (voices.length >= 128) voices.shift()?.cut(when);
        const voice = startVoice({
          context,
 -        destination: output,
@@ -76,27 +324,47 @@ diff --git a/node_modules/@gwegash/sf2-player/dist/index.js b/node_modules/@gweg
 +        pitch,
 +        voiceId,
          velocity,
-         time: when
+-        time: when
++        time: when,
++        elapsed,
++        heldSeconds
        });
-@@ -663,10 +671,16 @@
++      if (!voice) continue;
++      while (voices.length >= 128) voices.shift()?.cut(when);
+       if (voice.exclusiveClass !== 0) {
+         for (const other of voices) if (other.exclusiveClass === voice.exclusiveClass) other.cut(when);
+       }
+       voice.onEnded(() => {
+         voices = voices.filter((v) => v !== voice);
++        liveVoices.delete(voice);
        });
        voices.push(voice);
++      liveVoices.add(voice);
      }
--  };
 +    return voiceId;
-+  };
+   };
 +  const noteOn = (note, velocity = 100, time) => void noteOnExact(note, note, velocity, time);
    const noteOff = (note, time) => {
      const when = at(time);
      for (const voice of voices) if (voice.note === note) voice.release(when);
-+  };
+   };
 +  const noteOffVoice = (voiceId, time) => {
 +    const when = at(time);
 +    for (const voice of voices) if (voice.voiceId === voiceId) voice.release(when);
-   };
++  };
    const allNotesOff = (time) => {
      const when = at(time);
-@@ -685,14 +699,28 @@
+     for (const voice of voices) voice.release(when);
+   };
++  const allSoundOff = (time) => {
++    const when = Math.max(at(time), context.currentTime);
++    voices = [];
++    for (const voice of liveVoices) voice.silence(when);
++  };
+   return {
+     output,
+     programs,
+@@ -685,14 +851,28 @@ var createSF2Player = async (context, source) => {
        current = program;
      },
      noteOn,
@@ -118,19 +386,22 @@ diff --git a/node_modules/@gwegash/sf2-player/dist/index.js b/node_modules/@gweg
      noteOff,
 +    noteOffVoice,
      allNotesOff,
++    allSoundOff,
      dispose: () => {
        disposed = true;
-       for (const voice of voices) voice.cut(context.currentTime);
-       voices = [];
+-      for (const voice of voices) voice.cut(context.currentTime);
+-      voices = [];
 -      buffers.clear();
 -      regions.clear();
++      allSoundOff();
        output.disconnect();
      }
    };
 diff --git a/node_modules/@gwegash/sf2-player/dist/player.d.ts b/node_modules/@gwegash/sf2-player/dist/player.d.ts
+index f185f39..d25c727 100644
 --- a/node_modules/@gwegash/sf2-player/dist/player.d.ts
 +++ b/node_modules/@gwegash/sf2-player/dist/player.d.ts
-@@ -23,8 +23,16 @@
+@@ -23,10 +23,20 @@ export type SF2Player = {
      readonly selectProgram: (index: number) => void;
      /** Start a note. `time` is on the `AudioContext` clock; default is now. */
      readonly noteOn: (note: number, velocity?: number, time?: number) => void;
@@ -146,4 +417,8 @@ diff --git a/node_modules/@gwegash/sf2-player/dist/player.d.ts b/node_modules/@g
 +    readonly releaseSeconds: (key: number, velocity?: number) => number;
      /** Release every sounding note. */
      readonly allNotesOff: (time?: number) => void;
++    /** Cancel queued voices and quickly fade sounding voices at the given audio time. */
++    readonly allSoundOff: (time?: number) => void;
      /** Silence everything and release all resources. The player is unusable after. */
+     readonly dispose: () => void;
+ };

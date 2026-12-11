@@ -1,4 +1,4 @@
-import type { DrumVoiceId } from './types'
+import type { DrumVoiceId, JiNote, Track } from './types'
 
 export type DrumKitId = 'chip-drum-16' | 'fc-noise-8'
 export const DRUM_KITS: readonly { id: DrumKitId; name: string; description: string }[] = [
@@ -31,11 +31,30 @@ export const DRUM_VOICES: readonly DrumVoice[] = [
 ] as const
 
 export function drumVoice(id: unknown): DrumVoice {
+  if (typeof id === 'string' && /^midi-\d{1,3}$/.test(id)) {
+    const midi = Number(id.slice(5))
+    if (midi >= 0 && midi <= 127) return midiDrumVoice(midi)
+  }
   return DRUM_VOICES.find(voice => voice.id === id) ?? DRUM_VOICES.find(voice => voice.id === 'kick')!
+}
+
+const GM_PERCUSSION = ['Acoustic Bass Drum', 'Bass Drum 1', 'Side Stick', 'Acoustic Snare', 'Hand Clap', 'Electric Snare', 'Low Floor Tom', 'Closed Hi-Hat', 'High Floor Tom', 'Pedal Hi-Hat', 'Low Tom', 'Open Hi-Hat', 'Low-Mid Tom', 'Hi-Mid Tom', 'Crash Cymbal 1', 'High Tom', 'Ride Cymbal 1', 'Chinese Cymbal', 'Ride Bell', 'Tambourine', 'Splash Cymbal', 'Cowbell', 'Crash Cymbal 2', 'Vibraslap', 'Ride Cymbal 2', 'Hi Bongo', 'Low Bongo', 'Mute Hi Conga', 'Open Hi Conga', 'Low Conga', 'High Timbale', 'Low Timbale', 'High Agogo', 'Low Agogo', 'Cabasa', 'Maracas', 'Short Whistle', 'Long Whistle', 'Short Guiro', 'Long Guiro', 'Claves', 'Hi Wood Block', 'Low Wood Block', 'Mute Cuica', 'Open Cuica', 'Mute Triangle', 'Open Triangle']
+
+export function midiDrumVoice(midi: number, name?: string): DrumVoice {
+  const label = name || GM_PERCUSSION[midi - 35] || `Percussion ${midi}`
+  return { id: `midi-${midi}`, midi, name: label, shortName: label, color: DRUM_VOICES[midi % DRUM_VOICES.length].color, duration: .5 }
 }
 
 export function drumVoiceFromMidi(midi: number): DrumVoice {
   return DRUM_VOICES.reduce((best, voice) => Math.abs(voice.midi - midi) < Math.abs(best.midi - midi) ? voice : best)
+}
+
+/** Resolve a kit key without changing the saved melodic pitch. */
+export function drumVoiceForNote(track: Pick<Track, 'instrument'>, note: JiNote): DrumVoice {
+  if (track.instrument.kind !== 'sf2') return drumVoice(note.drumId)
+  const midi = note.drumId ? drumVoice(note.drumId).midi
+    : Math.min(127, Math.max(0, Math.round(69 + 12 * Math.log2(note.frequency / 440))))
+  return midiDrumVoice(midi)
 }
 
 const sampleCache = new WeakMap<BaseAudioContext, Map<string, AudioBuffer>>()
@@ -160,10 +179,10 @@ function drumSample(context: BaseAudioContext, voice: DrumVoice, kitId: DrumKitI
 
 export interface ScheduledDrumHit { source: AudioBufferSourceNode; gain: GainNode }
 
-export function scheduleDrumHit(context: BaseAudioContext, destination: AudioNode, id: DrumVoiceId | undefined, velocity: number, at: number, requestedKit?: string): ScheduledDrumHit {
+export function scheduleDrumHit(context: BaseAudioContext, destination: AudioNode, id: DrumVoiceId | undefined, velocity: number, at: number, requestedKit?: string, elapsed = 0): ScheduledDrumHit {
   const voice = drumVoice(id), kit = drumKit(requestedKit), source = context.createBufferSource(), gain = context.createGain()
   source.buffer = drumSample(context, voice, kit.id)
   gain.gain.setValueAtTime(Math.max(.0001, Math.min(1.25, velocity)) * (voice.id === 'snare' ? 2 : 1), at)
-  source.connect(gain); gain.connect(destination); source.start(at); source.stop(at + source.buffer.duration + .01)
+  source.connect(gain); gain.connect(destination); source.start(at, Math.min(elapsed, source.buffer.duration)); source.stop(at + Math.max(0, source.buffer.duration - elapsed) + .01)
   return { source, gain }
 }

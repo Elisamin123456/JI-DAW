@@ -1,4 +1,5 @@
-import type { JiAnnotation, JiNote, InstrumentState, JiProject, Track } from './types'
+import { sanitizeTuningSettings } from './project-codec'
+import type { JiAnnotation, JiNote, InstrumentState, JiProject, Track, TuningSettings } from './types'
 
 export interface TrackCodePayload {
   version: 1
@@ -15,7 +16,7 @@ export interface TrackCodePayload {
     notes: JiNote[]
     annotations: JiAnnotation[]
   }
-  context: Pick<JiProject, 'bpm' | 'signature' | 'snap' | 'bars' | 'swingEnabled' | 'swingAmount' | 'pitchRatios' | 'pitchMode' | 'pitchTonic' | 'tuningSystem' | 'tuningEdo' | 'harmonizeRatiosToEdo' | 'tuningIntervals'>
+  context: TuningSettings & Pick<JiProject, 'bpm' | 'signature' | 'snap' | 'bars' | 'swingEnabled' | 'swingAmount' | 'pitchRatios' | 'pitchNames' | 'pitchMode' | 'pitchTonic' | 'tuningSystem' | 'tuningEdo' | 'harmonizeRatiosToEdo' | 'tuningIntervals'>
 }
 
 function base64Url(bytes: Uint8Array): string {
@@ -49,7 +50,7 @@ async function gunzip(bytes: Uint8Array): Promise<Uint8Array> {
 
 function portableInstrument(instrument: InstrumentState): InstrumentState {
   if (instrument.kind !== 'sf2') return { ...instrument }
-  return { kind: 'sf2', name: instrument.name, bundledId: instrument.bundledId, programIndex: instrument.programIndex, programName: instrument.programName, missing: true }
+  return { kind: 'sf2', name: instrument.name, bundledId: instrument.bundledId, programIndex: instrument.programIndex, programName: instrument.programName, bank: instrument.bank, missing: true }
 }
 
 export async function encodeTrackCode(project: JiProject, track: Track): Promise<string> {
@@ -63,8 +64,9 @@ export async function encodeTrackCode(project: JiProject, track: Track): Promise
       annotations: track.annotations.map(annotation => ({ ...annotation }))
     },
     context: {
+      ...sanitizeTuningSettings(project),
       bpm: project.bpm, signature: project.signature, snap: project.snap, bars: project.bars, swingEnabled: project.swingEnabled, swingAmount: project.swingAmount,
-      pitchRatios: project.pitchRatios.map(ratio => [ratio[0], ratio[1]]), pitchMode: project.pitchMode, pitchTonic: project.pitchTonic,
+      pitchRatios: project.pitchRatios.map(ratio => [ratio[0], ratio[1]]), pitchNames: project.pitchNames?.slice(), pitchMode: project.pitchMode, pitchTonic: project.pitchTonic,
       tuningSystem: project.tuningSystem, tuningEdo: project.tuningEdo, harmonizeRatiosToEdo: project.harmonizeRatiosToEdo,
       tuningIntervals: project.tuningIntervals.map(interval => ({ ...interval }))
     }

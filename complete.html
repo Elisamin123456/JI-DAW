@@ -6,8 +6,8 @@
   <meta name="color-scheme" content="dark" />
   <title>纯律和音图 DAW</title>
   <link rel="icon" href="./complete-assets/favicon-CqQr6oo1.ico" />
-  <script type="module" crossorigin src="./complete-assets/index-DZ3ajpSB.js"></script>
-  <link rel="stylesheet" crossorigin href="./complete-assets/index-DX8i-N6W.css">
+  <script type="module" crossorigin src="./complete-assets/index-Cz4t3zAX.js"></script>
+  <link rel="stylesheet" crossorigin href="./complete-assets/index-pQ4RxNGs.css">
 </head>
 <body>
   <section id="track-view" class="view track-view">
@@ -15,10 +15,10 @@
       <div class="brand"><span class="brand-mark">λ</span><strong>纯律和音图</strong><small>JI DAW</small></div>
       <input id="project-name" class="project-name" value="未命名工程" aria-label="工程名称" />
       <nav class="header-actions">
-        <button id="new-project" class="text-button">新建</button>
+        <details id="new-project-picker" class="new-project-picker"><summary class="text-button">新建 ▾</summary><div class="new-project-options glass"><button id="new-default-project" class="text-button">新建默认工程</button><button id="new-project" class="text-button">新建空白工程</button></div></details>
         <button id="open-project" class="text-button">打开</button>
-        <button id="import-midi" class="text-button">导入 MIDI</button>
-        <button id="export-midi" class="text-button">导出 MIDI</button>
+        <button id="import-midi" class="text-button" title="导入 MIDI 或 MusicXML">导入乐谱</button>
+        <details id="score-export-picker" class="new-project-picker"><summary class="text-button">导出乐谱 ▾</summary><div class="new-project-options glass"><button id="export-midi" class="text-button">导出 MIDI</button><button id="export-musicxml" class="text-button">导出 MusicXML</button></div></details>
         <button id="export-mp3" class="text-button">导出 MP3</button>
         <button id="save-export-log" class="text-button">导出日志</button>
         <button id="import-track-code" class="text-button">导入码</button>
@@ -29,7 +29,7 @@
 
     <main class="playlist">
       <aside class="track-list glass">
-        <header class="track-list-title"><div><strong>轨道</strong><small id="track-count">3</small></div><div class="track-add-actions"><button id="add-drum-track" class="add-audio-track" title="新建固定采样芯片鼓轨">＋ 鼓组</button><button id="import-audio-track" class="add-audio-track" title="导入音频并建立音频轨">＋ 音频</button><button id="add-track" class="add-track" title="新建乐器轨">＋</button></div></header>
+        <header class="track-list-title"><div><strong>轨道</strong><small id="track-count">3</small></div><div class="track-add-actions"><button id="add-drum-track" class="add-audio-track" title="新建 PC-98 鼓轨">＋ 鼓组</button><button id="import-audio-track" class="add-audio-track" title="导入音频并建立音频轨">＋ 音频</button><button id="add-track" class="add-track" title="新建乐器轨">＋</button></div></header>
         <div id="track-rows"></div>
       </aside>
       <section id="overview-scroll" class="overview-scroll">
@@ -49,8 +49,7 @@
       <button id="open-global-piano" class="global-piano-button" title="显示全部轨道；音符只读，仅可编辑文字">◎ 全局钢琴窗</button>
       <span class="transport-separator"></span>
       <label class="compact-input"><span>BPM</span><input id="bpm-input" inputmode="decimal" value="120" /></label>
-      <label class="compact-input"><span>拍号</span><select id="signature-select"><option>4/4</option><option>3/4</option><option>5/4</option><option>6/8</option><option>7/8</option></select></label>
-      <label class="compact-input"><span>吸附</span><select id="snap-select"><option value="0.03125">1/32 拍</option><option value="0.0625">1/16 拍</option><option value="0.125">1/8 拍</option><option value="0.25">1/4 拍</option><option value="0.5">1/2 拍</option><option value="1">1 拍</option><option value="2">2 拍</option><option value="0.08333333333333333">1/12 拍（三十二分三连音）</option><option value="0.16666666666666666">1/6 拍（十六分三连音）</option><option value="0.3333333333333333">1/3 拍（八分三连音）</option><option value="0.6666666666666666">2/3 拍（四分三连音）</option><option value="0">关闭</option></select></label>
+      <label class="compact-input"><span>拍号</span><input id="signature-select" type="text" placeholder="4/4" title="分子 1–255 / 分母 1–128" spellcheck="false" /></label>
       <span class="transport-spacer"></span>
       <button id="overview-copy" class="plain-icon" title="复制所选音符（Ctrl+C）">▣</button>
       <button id="overview-paste" class="plain-icon" title="粘贴到播放光标（Ctrl+V）">▤</button>
@@ -90,6 +89,8 @@
       <button id="piano-follow" class="toolbar-button" title="播放跟随：关闭（点击切换）">⌖</button>
       <span id="piano-position" class="piano-position">001:01:000</span>
       <span class="toolbar-spacer"></span>
+      <label class="piano-snap" title="时间吸附"><span>吸附</span><select id="snap-select" aria-label="时间吸附（以四分音符为 1 拍）"><option value="0.03125">1/32 拍</option><option value="0.0625">1/16 拍</option><option value="0.125">1/8 拍</option><option value="0.25">1/4 拍</option><option value="0.5">1/2 拍</option><option value="1">1 拍</option><option value="2">2 拍</option><option value="0.08333333333333333">1/12 拍（三十二分三连音）</option><option value="0.16666666666666666">1/6 拍（十六分三连音）</option><option value="0.3333333333333333">1/3 拍（八分三连音）</option><option value="0.6666666666666666">2/3 拍（四分三连音）</option><option value="0">关闭</option></select></label>
+      <button id="piano-metronome" class="toolbar-button" title="节拍器" aria-pressed="false">节拍器</button>
       <button id="piano-settings" class="toolbar-button" title="钢琴窗设置">⚙</button>
       <button id="piano-mixer" class="toolbar-button" title="混音台">≋</button>
     </footer>
@@ -115,14 +116,15 @@
         <input id="root-move-numerator" value="3" inputmode="numeric" /><span>/</span><input id="root-move-denominator" value="2" inputmode="numeric" />
         <button id="root-move-ratio" class="apply-button">移动</button>
       </div>
-      <div class="ratio-quick" data-target="root-move"><button data-prime="2">2</button><button data-prime="3">3</button><button data-prime="5">5</button><button data-prime="7">7</button><button data-prime="11">11</button><button data-prime="13">13</button></div><div class="ratio-preset-panel" data-for="root-move"></div>
+      <div class="ratio-quick" data-target="root-move"><button data-prime="2">2</button><button data-prime="3">3</button><button data-prime="5">5</button><button data-prime="7">7</button><button data-prime="11">11</button><button data-prime="13">13</button><button data-prime="17">17</button><button data-prime="19">19</button></div><div class="ratio-preset-panel" data-for="root-move"></div>
       <div class="interval-caption second-caption">从此音添加</div>
       <div class="fraction-row">
         <select id="root-direction"><option value="up">向上</option><option value="down">向下</option></select>
         <input id="root-numerator" value="3" inputmode="numeric" /><span>/</span><input id="root-denominator" value="2" inputmode="numeric" />
         <button id="root-add-ratio" class="apply-button">添加</button>
       </div>
-      <div class="ratio-quick" data-target="root"><button data-prime="2">2</button><button data-prime="3">3</button><button data-prime="5">5</button><button data-prime="7">7</button><button data-prime="11">11</button><button data-prime="13">13</button></div><div class="ratio-preset-panel" data-for="root"></div>
+      <div class="ratio-quick" data-target="root"><button data-prime="2">2</button><button data-prime="3">3</button><button data-prime="5">5</button><button data-prime="7">7</button><button data-prime="11">11</button><button data-prime="13">13</button><button data-prime="17">17</button><button data-prime="19">19</button></div><div class="ratio-preset-panel" data-for="root"></div>
+      <section class="chord-menu" data-chord-menu aria-label="一键和弦"></section>
     </article>
 
     <article id="note-menu" class="note-menu glass">
@@ -142,19 +144,20 @@
         <input id="note-move-numerator" value="3" inputmode="numeric" /><span>/</span><input id="note-move-denominator" value="2" inputmode="numeric" />
         <button id="note-move-ratio" class="apply-button">移动</button>
       </div>
-      <div class="ratio-quick" data-target="note-move"><button data-prime="2">2</button><button data-prime="3">3</button><button data-prime="5">5</button><button data-prime="7">7</button><button data-prime="11">11</button><button data-prime="13">13</button></div><div class="ratio-preset-panel" data-for="note-move"></div>
+      <div class="ratio-quick" data-target="note-move"><button data-prime="2">2</button><button data-prime="3">3</button><button data-prime="5">5</button><button data-prime="7">7</button><button data-prime="11">11</button><button data-prime="13">13</button><button data-prime="17">17</button><button data-prime="19">19</button></div><div class="ratio-preset-panel" data-for="note-move"></div>
       <div class="interval-caption second-caption">从此音添加</div>
       <div class="fraction-row compact">
         <select id="extend-direction"><option value="up">向上</option><option value="down">向下</option></select>
         <input id="extend-numerator" value="3" inputmode="numeric" /><span>/</span><input id="extend-denominator" value="2" inputmode="numeric" />
         <button id="note-extend-ratio" class="apply-button">添加</button>
       </div>
-      <div class="ratio-quick" data-target="note-add"><button data-prime="2">2</button><button data-prime="3">3</button><button data-prime="5">5</button><button data-prime="7">7</button><button data-prime="11">11</button><button data-prime="13">13</button></div><div class="ratio-preset-panel" data-for="note-add"></div>
+      <div class="ratio-quick" data-target="note-add"><button data-prime="2">2</button><button data-prime="3">3</button><button data-prime="5">5</button><button data-prime="7">7</button><button data-prime="11">11</button><button data-prime="13">13</button><button data-prime="17">17</button><button data-prime="19">19</button></div><div class="ratio-preset-panel" data-for="note-add"></div>
+      <section class="chord-menu" data-chord-menu aria-label="一键和弦"></section>
     </article>
 
     <article id="settings-menu" class="settings-menu glass">
       <header><strong>钢琴窗设置</strong><button class="close-popup menu-icon">×</button></header>
-      <label><span>吸附</span><select id="settings-snap"><option value="0.03125">1/32 拍</option><option value="0.0625">1/16 拍</option><option value="0.125">1/8 拍</option><option value="0.25">1/4 拍</option><option value="0.5">1/2 拍</option><option value="1">1 拍</option><option value="2">2 拍</option><option value="0.08333333333333333">1/12 拍（三十二分三连音）</option><option value="0.16666666666666666">1/6 拍（十六分三连音）</option><option value="0.3333333333333333">1/3 拍（八分三连音）</option><option value="0.6666666666666666">2/3 拍（四分三连音）</option><option value="0">关闭</option></select></label>
+      <label><span>时间吸附</span><output id="settings-snap"></output></label>
       <label><span>视图</span><button id="settings-reset-view" class="source-picker">复位缩放与位置</button></label>
     </article>
 
@@ -171,31 +174,52 @@
   <article id="global-settings-menu" class="settings-menu global-settings-menu glass">
     <header><strong>全局设置</strong><button class="close-popup menu-icon">×</button></header>
     <label><span>BPM</span><input id="global-bpm" inputmode="decimal" /></label>
-    <label><span>拍号</span><select id="global-signature"><option>4/4</option><option>3/4</option><option>5/4</option><option>6/8</option><option>7/8</option></select></label>
-    <label><span>小节数</span><input id="global-bars" type="number" min="4" max="256" /></label>
-    <label><span>时间吸附</span><select id="global-snap"><option value="0.03125">1/32 拍</option><option value="0.0625">1/16 拍</option><option value="0.125">1/8 拍</option><option value="0.25">1/4 拍</option><option value="0.5">1/2 拍</option><option value="1">1 拍</option><option value="2">2 拍</option><option value="0.08333333333333333">1/12 拍（三十二分三连音）</option><option value="0.16666666666666666">1/6 拍（十六分三连音）</option><option value="0.3333333333333333">1/3 拍（八分三连音）</option><option value="0.6666666666666666">2/3 拍（四分三连音）</option><option value="0">关闭</option></select></label>
+    <label><span>拍号</span><input id="global-signature" type="text" placeholder="4/4" title="分子 1–255 / 分母 1–128" spellcheck="false" /></label>
+    <label><span>小节数</span><input id="global-bars" type="number" min="4" /></label>
     <label class="swing-row"><span>Swing</span><input id="global-swing" type="checkbox" title="启用 Swing"><input id="global-swing-amount" type="range" min="0" max="100" step="1" value="50" title="Swing 强度"><output id="global-swing-value">50%</output></label>
-    <label><span>节拍器</span><input id="global-metronome" type="checkbox" /></label>
     <label><span>音高吸附</span><button id="global-scale" class="source-picker">调律系统…</button></label>
   </article>
 
   <article id="scale-menu" class="scale-menu glass">
-    <header><div><strong>调律设置</strong><small>固定调式，或自由建立纯律与 N-EDO 音阶</small></div><button class="close-popup menu-icon">×</button></header>
+    <header><div><strong>调律设置</strong></div><button class="close-popup menu-icon">×</button></header>
     <label class="scale-mode-row"><span>主音</span><select id="scale-tonic">
       <option value="0">C</option><option value="1">C♯</option><option value="2">D</option><option value="3">E♭</option><option value="4">E</option><option value="5">F</option><option value="6">F♯</option><option value="7">G</option><option value="8">A♭</option><option value="9">A</option><option value="10">B♭</option><option value="11">B</option>
     </select></label>
-    <label class="scale-mode-row"><span>体系</span><select id="scale-system"><option value="preset">固定默认调式</option><option value="ratio">自由纯律比例</option><option value="edo">自由 N-EDO</option></select></label>
+    <label class="scale-mode-row"><span>体系</span><select id="scale-system"><option value="preset">纯律 (Just Intonation)</option><option value="well">良律 (Well Temperament)</option><option value="regular">规则律制 (Regular Temperament)</option><option value="edo">N-EDO</option><option value="cents">Free Cents</option></select></label>
+    <label id="scale-ji-row" class="scale-mode-row"><span>纯律</span><select id="scale-ji-preset">
+      <option value="duodene">Duodene</option><option value="ptolemy">Ptolemy's intense diatonic</option><option value="pythagorean">毕达哥拉斯律 (Pythagorean)</option><option value="septimal-ji">7-limit JI</option><option value="custom">Custom JI</option><option value="saved">工程中保存的比值</option>
+    </select></label>
     <section id="scale-preset-panel"><label class="scale-mode-row"><span>调式</span><select id="scale-mode">
-      <option value="chromatic">十二音阶</option><option value="ionian">大调</option><option value="dorian">多利亚</option><option value="phrygian">弗里吉亚</option><option value="lydian">利底亚</option><option value="mixolydian">混合利底亚</option><option value="aeolian">小调（自然与旋律）</option><option value="locrian">洛克里亚</option><option value="major-pentatonic">大调五声音阶</option><option value="minor-pentatonic">小调五声音阶</option>
+      <option value="chromatic">全部音级</option><option value="ionian">大调</option><option value="dorian">多利亚</option><option value="phrygian">弗里吉亚</option><option value="lydian">利底亚</option><option value="mixolydian">混合利底亚</option><option value="aeolian">Aeolian（自然小调）</option><option value="locrian">洛克里亚</option><option value="major-pentatonic">大调五声音阶</option><option value="minor-pentatonic">小调五声音阶</option>
     </select></label><div id="scale-preset-list" class="tuning-preview-list"></div></section>
+    <section id="scale-well-panel" class="hidden">
+      <label class="scale-mode-row"><span>预设</span><select id="scale-well-preset">
+        <option value="werckmeister-iii">Werckmeister III</option><option value="kirnberger-iii">Kirnberger III</option><option value="vallotti">Vallotti</option><option value="young-ii">Young II</option>
+      </select></label>
+      <div id="scale-well-list" class="tuning-preview-list"></div>
+    </section>
+    <section id="scale-regular-panel" class="hidden">
+      <label class="scale-mode-row"><span>预设</span><select id="scale-regular-preset">
+        <optgroup label="Rank-2"><option value="quarter-comma">1/4-comma Meantone</option><option value="third-comma">1/3-comma Meantone</option><option value="two-sevenths-comma">2/7-comma Meantone</option><option value="septimal-meantone">Septimal meantone</option></optgroup>
+        <optgroup label="Rank-3"><option value="marvel">Marvel</option></optgroup>
+      </select></label>
+      <label class="scale-mode-row"><span>3/2</span><input id="scale-generator-fifth" type="number" step="any" min="0" max="1200" aria-label="五度生成元 3/2（音分）"></label>
+      <label id="scale-third-row" class="scale-mode-row"><span>5/4</span><input id="scale-generator-third" type="number" step="any" min="0" max="1200" aria-label="大三度生成元 5/4（音分）"></label>
+      <label class="scale-mode-row"><span>链长度</span><input id="scale-chain-steps" type="number" min="2" max="128" list="scale-chain-sizes" aria-label="每条五度链的步数">
+        <datalist id="scale-chain-sizes"><option value="7"></option><option value="12"></option><option value="19"></option><option value="31"></option></datalist>
+      </label>
+      <output id="scale-regular-mapping" class="tuning-naming-help" aria-live="polite"></output>
+    </section>
+    <label id="scale-harmonize-row" class="scale-harmonize-row"><input id="scale-harmonize" type="checkbox" aria-describedby="scale-harmonize-help"><span><strong>调和全部音符</strong><small id="scale-harmonize-help"></small></span></label>
     <section id="scale-custom-panel" class="hidden">
-      <label id="scale-edo-row" class="scale-mode-row"><span>等分</span><input id="scale-edo" type="number" min="2" max="9999" value="12"><b>EDO</b></label>
-      <label id="scale-harmonize-row" class="scale-harmonize-row hidden"><input id="scale-harmonize" type="checkbox"><span><strong>调和全部音符</strong><small>显示、播放与导出时把全部音符投影到完整 N-EDO 格点；原始纯律频率保持不变，关闭即可完整恢复</small></span></label>
-      <div class="tuning-root-row"><strong id="scale-root-name">C</strong><span id="scale-root-value">1/1</span><small>基音</small></div>
+      <label id="scale-reference-row" class="scale-mode-row"><span id="scale-reference-label">Reference Hz</span><input id="scale-reference-hz" aria-labelledby="scale-reference-label" type="number" min="0" step="any" placeholder="440"></label>
+      <div id="scale-edo-row" class="scale-mode-row"><label for="scale-edo">等分</label><input id="scale-edo" type="number" min="2" max="9999" value="12"><select id="scale-quick-edo" aria-label="常用 EDO"><option value="">常用 EDO</option><option value="12">12-EDO</option><option value="19">19-EDO</option><option value="22">22-EDO</option><option value="31">31-EDO</option><option value="53">53-EDO</option></select></div>
+      <div class="tuning-root-row"><input id="scale-root-name" placeholder="C" maxlength="80" aria-label="基音音名"><span id="scale-root-value">1/1</span><small>基音</small></div>
       <div id="scale-interval-list" class="scale-interval-list"></div>
+      <p id="scale-interval-help" class="tuning-naming-help"></p>
       <button id="scale-add-interval" class="source-picker tuning-add">＋ 添加音程</button>
     </section>
-    <footer class="tuning-footer"><button id="scale-import" class="text-button">导入</button><button id="scale-export" class="text-button">导出</button><button id="scale-default" class="text-button">设为默认</button><span></span><button id="scale-apply" class="primary-button">应用</button></footer>
+    <footer class="tuning-footer"><button id="scale-import" class="text-button">导入</button><button id="scale-export" class="text-button">导出</button><button id="scale-default" class="text-button">设为默认</button><select id="scale-export-format" aria-label="调律表导出格式"><option value="jituning">JITUNING</option><option value="scl">Scala SCL</option><option value="kbm">Scala KBM</option><option value="tun">AnaMark TUN</option></select><button id="scale-apply" class="primary-button">应用</button></footer>
   </article>
 
   <dialog id="confirm-dialog" class="confirm-dialog glass">

@@ -7,11 +7,16 @@ export const PRIME_COLORS: Record<number, string> = {
   7: '#b598ee',
   11: '#ffc247',
   13: '#b5b500',
-  17: '#ed9877'
+  17: '#ed9877',
+  19: '#4fd6e8',
+  23: '#5d9bff',
+  29: '#e879d4',
+  31: '#5ce8b8'
 }
 
 const COLOR_NAMES: Record<number, string> = {
-  2: '灰色', 3: '红色', 5: '绿色', 7: '紫色', 11: '橙色', 13: '黄绿色', 17: '珊瑚色'
+  2: '灰色', 3: '红色', 5: '绿色', 7: '紫色', 11: '橙色', 13: '黄绿色', 17: '珊瑚色',
+  19: '天青色', 23: '亮蓝色', 29: '品红色', 31: '薄荷青'
 }
 
 export interface IntervalConnectionStyle {
@@ -19,7 +24,7 @@ export interface IntervalConnectionStyle {
   width: number
   /** 原工程 lineConfig.t：关联音音线上的连接位置，0/0.5/1 = 左/中/右。 */
   childAnchor: number
-  /** 原工程 lineConfig.b：父音音线上的连接位置。 */
+  /** 原工程 lineConfig.b：父音端在关联音时间区间内的水平位置。 */
   parentAnchor: number
   /** 原工程 lineConfig.m：连接线中点的水平偏移。 */
   middleOffset: number
@@ -30,7 +35,9 @@ const INTERVAL_NAMES = new Map<string, string>([
   ['6/5', '纯律小三度'], ['5/4', '纯律大三度'], ['4/3', '纯四度'], ['45/32', '增四度'],
   ['64/45', '减五度'], ['3/2', '纯五度'], ['8/5', '纯律小六度'], ['5/3', '纯律大六度'],
   ['7/4', '自然七度'], ['15/8', '纯律大七度'], ['2/1', '纯八度'], ['11/8', '第 11 谐音'],
-  ['13/8', '第 13 谐音'], ['81/80', '合成逗号'], ['64/63', '七限逗号'], ['33/32', '十一限微分音']
+  ['13/8', '第 13 谐音'], ['81/80', '合成逗号'], ['64/63', '七限逗号'], ['33/32', '十一限微分音'],
+  ['17/16', '十七限小二度'], ['32/17', '下行十七限大七度'],
+  ['19/16', '十九限小三度'], ['32/19', '下行十九限大六度']
 ])
 
 export function gcd(a: number, b: number): number {
@@ -61,25 +68,33 @@ export function ratioValue(ratio: RatioSpec): number {
   return ratio.direction === 'up' ? value : 1 / value
 }
 
-function largestPrimeFactor(value: number): number {
-  let n = Math.abs(Math.trunc(value))
-  let largest = 1
-  while (n % 2 === 0) { largest = 2; n /= 2 }
-  for (let factor = 3; factor * factor <= n; factor += 2) {
-    while (n % factor === 0) { largest = factor; n /= factor }
+const factorCache = new Map<number, ReadonlyArray<readonly [number, number]>>()
+
+export function primeFactors(value: number): ReadonlyArray<readonly [number, number]> {
+  const cached = factorCache.get(value)
+  if (cached) return cached
+  let remainder = value
+  const factors: Array<[number, number]> = []
+  for (let prime = 2; prime * prime <= remainder; prime += prime === 2 ? 1 : 2) {
+    let exponent = 0
+    while (remainder % prime === 0) { remainder /= prime; exponent++ }
+    if (exponent) factors.push([prime, exponent])
   }
-  return n > 1 ? Math.max(largest, n) : largest
+  if (remainder > 1) factors.push([remainder, 1])
+  if (factorCache.size < 4096) factorCache.set(value, factors)
+  return factors
 }
 
 export function primeLimit(ratio: RatioSpec): number {
-  return Math.max(largestPrimeFactor(ratio.numerator), largestPrimeFactor(ratio.denominator), 2)
+  return Math.max(primeFactors(ratio.numerator).at(-1)?.[0] ?? 2, primeFactors(ratio.denominator).at(-1)?.[0] ?? 2)
+}
+
+function primeColor(limit: number): string {
+  return PRIME_COLORS[limit] ?? `hsl(${(limit * 137.507764) % 360} 90% 87%)`
 }
 
 export function intervalColor(ratio?: RatioSpec): string {
-  if (!ratio) return '#f2ad3f'
-  const limit = primeLimit(ratio)
-  if (PRIME_COLORS[limit]) return PRIME_COLORS[limit]
-  return '#d6dde5'
+  return ratio ? primeColor(primeLimit(ratio)) : '#f2ad3f'
 }
 
 /**
@@ -90,15 +105,21 @@ export function intervalConnectionStyle(ratio: RatioSpec): IntervalConnectionSty
   const limit = primeLimit(ratio)
   const down = ratio.direction === 'down'
   switch (limit) {
-    case 2: return { color: PRIME_COLORS[2], width: 3, childAnchor: .5, parentAnchor: .5, middleOffset: 0 }
-    case 3: return { color: PRIME_COLORS[3], width: 7, childAnchor: 0, parentAnchor: 0, middleOffset: 0 }
-    case 5: return { color: PRIME_COLORS[5], width: 7, childAnchor: 1, parentAnchor: 1, middleOffset: 0 }
-    case 7: return { color: PRIME_COLORS[7], width: 7, childAnchor: down ? 0 : 1, parentAnchor: down ? 1 : 0, middleOffset: 0 }
-    case 11: return { color: PRIME_COLORS[11], width: 7, childAnchor: down ? 1 : 0, parentAnchor: down ? 0 : 1, middleOffset: 0 }
-    case 13: return { color: PRIME_COLORS[13], width: 7, childAnchor: 0, parentAnchor: 0, middleOffset: -16 }
-    case 17: return { color: PRIME_COLORS[17], width: 7, childAnchor: 1, parentAnchor: 1, middleOffset: 16 }
-    default: return { color: '#d6dde5', width: 7, childAnchor: .5, parentAnchor: .5, middleOffset: 0 }
+    case 2: return { color: PRIME_COLORS[2], width: 4, childAnchor: .5, parentAnchor: .5, middleOffset: 0 }
+    case 3: return { color: PRIME_COLORS[3], width: 9, childAnchor: 0, parentAnchor: 0, middleOffset: 0 }
+    case 5: return { color: PRIME_COLORS[5], width: 9, childAnchor: 1, parentAnchor: 1, middleOffset: 0 }
+    case 7: return { color: PRIME_COLORS[7], width: 9, childAnchor: down ? 0 : 1, parentAnchor: down ? 1 : 0, middleOffset: 0 }
+    case 11: return { color: PRIME_COLORS[11], width: 9, childAnchor: down ? 1 : 0, parentAnchor: down ? 0 : 1, middleOffset: 0 }
+    case 13: return { color: PRIME_COLORS[13], width: 9, childAnchor: 0, parentAnchor: 0, middleOffset: -16 }
+    case 17: return { color: PRIME_COLORS[17], width: 9, childAnchor: 1, parentAnchor: 1, middleOffset: 16 }
+    default: return { color: primeColor(limit), width: 9, childAnchor: .5, parentAnchor: .5, middleOffset: 0 }
   }
+}
+
+export function intervalConnectionAnchors(childBaseX: number, childLength: number, style: IntervalConnectionStyle) {
+  const inset = Math.min(style.width / 2, childLength / 2)
+  const at = (anchor: number) => childBaseX + childLength * anchor - Math.sign(anchor - .5) * inset
+  return { childX: at(style.childAnchor), parentX: at(style.parentAnchor) }
 }
 
 export function centsOf(ratio: RatioSpec): number {
@@ -118,7 +139,7 @@ export function intervalName(ratio?: RatioSpec): string {
   if (!ratio) return '独立基音'
   const key = octaveReducedKey(ratio)
   const base = INTERVAL_NAMES.get(key) ?? `${primeLimit(ratio)} 限纯律音程`
-  return ratio.direction === 'down' ? `下行${base}` : base
+  return ratio.direction === 'down' && !base.startsWith('下行') ? `下行${base}` : base
 }
 
 export function ratioLabel(ratio: RatioSpec): string {
@@ -128,6 +149,6 @@ export function ratioLabel(ratio: RatioSpec): string {
 
 export function ratioDescription(ratio: RatioSpec): string {
   const limit = primeLimit(ratio)
-  const colorName = COLOR_NAMES[limit] ?? '白色'
+  const colorName = COLOR_NAMES[limit] ?? '亮色'
   return `${ratio.numerator}/${ratio.denominator} · ${Math.abs(centsOf(ratio)).toFixed(3)} 音分 · ${limit} 限（${colorName}）`
 }

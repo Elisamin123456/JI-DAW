@@ -75,6 +75,28 @@ export interface ScheduledSynthVoice {
 }
 
 const periodicWaveCache = new WeakMap<BaseAudioContext, Map<string, PeriodicWave>>()
+const waveCoefficients = new WeakMap<PeriodicWave, { real: Float32Array<ArrayBuffer>; imag: Float32Array<ArrayBuffer>; disableNormalization: boolean }>()
+
+function makePeriodicWave(context: BaseAudioContext, real: Float32Array<ArrayBuffer>, imag: Float32Array<ArrayBuffer>, disableNormalization = false): PeriodicWave {
+  const wave = context.createPeriodicWave(real, imag, { disableNormalization })
+  waveCoefficients.set(wave, { real, imag, disableNormalization })
+  return wave
+}
+
+function resumePeriodicWave(context: BaseAudioContext, frequency: number, elapsed: number, wave?: PeriodicWave | null): PeriodicWave {
+  const coefficients = wave && waveCoefficients.get(wave)
+  const real = coefficients?.real ?? new Float32Array([0, 0]), imag = coefficients?.imag ?? new Float32Array([0, 1])
+  const shiftedReal = new Float32Array(real.length), shiftedImag = new Float32Array(imag.length)
+  // OscillatorNode integrates the AudioParam's Float32 phase step per sample.
+  const phaseStep = Math.fround(Math.fround(frequency) * Math.fround(1 / context.sampleRate))
+  const phase = 2 * Math.PI * ((phaseStep * context.sampleRate * elapsed) % 1)
+  for (let harmonic = 1; harmonic < real.length; harmonic++) {
+    const cos = Math.cos(phase * harmonic), sin = Math.sin(phase * harmonic)
+    shiftedReal[harmonic] = real[harmonic] * cos + imag[harmonic] * sin
+    shiftedImag[harmonic] = imag[harmonic] * cos - real[harmonic] * sin
+  }
+  return context.createPeriodicWave(shiftedReal, shiftedImag, { disableNormalization: coefficients?.disableNormalization ?? true })
+}
 
 function waveCache(context: BaseAudioContext): Map<string, PeriodicWave> {
   let cache = periodicWaveCache.get(context)
@@ -91,7 +113,7 @@ function additivePeriodicWave(context: BaseAudioContext, preset: SynthPreset, fr
   const maximum = Math.max(...layers.map(layer => layer.ratio)), real = new Float32Array(maximum + 1), imag = new Float32Array(maximum + 1)
   const total = Math.max(.001, layers.reduce((sum, layer) => sum + Math.abs(layer.gain), 0))
   for (const layer of layers) imag[layer.ratio] += layer.gain / total
-  const wave = context.createPeriodicWave(real, imag, { disableNormalization: true })
+  const wave = makePeriodicWave(context, real, imag, true)
   cache.set(key, wave)
   return wave
 }
@@ -113,7 +135,7 @@ function bandLimitedBasicWave(context: BaseAudioContext, type: OscillatorType, f
     } else if (type === 'sawtooth') imag[harmonic] = (harmonic % 2 ? 1 : -1) / harmonic
     else if (harmonic % 2) imag[harmonic] = (harmonic % 4 === 1 ? 1 : -1) / (harmonic * harmonic)
   }
-  const wave = context.createPeriodicWave(real, imag)
+  const wave = makePeriodicWave(context, real, imag)
   cache.set(key, wave)
   return wave
 }
@@ -134,7 +156,7 @@ function fcTrianglePeriodicWave(context: BaseAudioContext, frequency: number): P
       imag[harmonic] += sample * (Math.cos(phaseStart) - Math.cos(phaseEnd)) / (Math.PI * harmonic)
     }
   }
-  const wave = context.createPeriodicWave(real, imag)
+  const wave = makePeriodicWave(context, real, imag)
   cache.set(key, wave)
   return wave
 }
@@ -153,12 +175,14 @@ export function scheduleSynthVoice(
   velocity: number,
   at: number,
   duration: number,
-  presetId?: string
+  presetId?: string,
+  elapsed = 0
 ): ScheduledSynthVoice {
   const preset = synthPreset(presetId)
   const envelope = context.createGain()
   const peak = Math.max(.0001, Math.min(1.25, velocity) * preset.level * perceivedLevelCompensation(frequency))
-  const releaseAt = at + Math.max(.01, duration)
+  const originalRelease = Math.max(.01, duration)
+  const releaseAt = at + originalRelease
   const attackDuration = Math.min(preset.attack, Math.max(.001, duration))
   const attackEnd = at + attackDuration
   const decayDuration = Math.min(preset.decay, Math.max(0, releaseAt - attackEnd))
@@ -190,11 +214,19 @@ export function scheduleSynthVoice(
   }
   envelope.connect(destination)
 
-  envelope.gain.setValueAtTime(.0001, at)
-  envelope.gain.linearRampToValueAtTime(peak, attackEnd)
-  if (decayDuration > 0) envelope.gain.exponentialRampToValueAtTime(Math.max(.0001, sustainPeak), decayEnd)
-  envelope.gain.setValueAtTime(Math.max(.0001, releaseValue), releaseAt)
-  envelope.gain.exponentialRampToValueAtTime(.0001, releaseAt + preset.release)
+  const end = at + originalRelease + preset.release - elapsed
+  if (elapsed === 0) {
+    envelope.gain.setValueAtTime(.0001, at)
+    envelope.gain.linearRampToValueAtTime(peak, attackEnd)
+    if (decayDuration > 0) envelope.gain.exponentialRampToValueAtTime(Math.max(.0001, sustainPeak), decayEnd)
+  } else {
+    // The chunk preroll covers every built-in synth attack and decay.
+    const releaseProgress = Math.min(1, Math.max(0, (elapsed - originalRelease) / preset.release))
+    const level = Math.max(.0001, releaseValue)
+    envelope.gain.setValueAtTime(level * (.0001 / level) ** releaseProgress, at)
+  }
+  if (elapsed <= originalRelease) envelope.gain.setValueAtTime(Math.max(.0001, releaseValue), releaseAt - elapsed)
+  if (end > at) envelope.gain.exponentialRampToValueAtTime(.0001, end)
 
   const layerTotal = Math.max(.001, preset.layers.reduce((sum, layer) => sum + Math.abs(layer.gain), 0))
   const sources: AudioScheduledSourceNode[] = []
@@ -204,10 +236,10 @@ export function scheduleSynthVoice(
   const periodicWave = additivePeriodicWave(context, preset, frequency)
   if (periodicWave) {
     const oscillator = context.createOscillator()
-    oscillator.setPeriodicWave(periodicWave)
-    oscillator.frequency.setValueAtTime(frequency, at)
+    oscillator.setPeriodicWave(elapsed ? resumePeriodicWave(context, frequency, elapsed, periodicWave) : periodicWave)
+    oscillator.frequency.value = frequency
     oscillator.connect(filterInput)
-    oscillator.start(at); oscillator.stop(releaseAt + preset.release + .06)
+    oscillator.start(at); oscillator.stop(Math.max(at, end + .06))
     sources.push(oscillator)
     return { sources, nodes }
   }
@@ -219,13 +251,15 @@ export function scheduleSynthVoice(
     const basicWave = layer.chipWave === 'fc-triangle'
       ? fcTrianglePeriodicWave(context, layerFrequency)
       : bandLimitedBasicWave(context, layer.waveform, layerFrequency, layer.pulseWidth)
-    if (basicWave) oscillator.setPeriodicWave(basicWave); else oscillator.type = layer.waveform
-    oscillator.frequency.setValueAtTime(layerFrequency, at)
+    if (elapsed) oscillator.setPeriodicWave(resumePeriodicWave(context, layerFrequency, elapsed, basicWave))
+    else if (basicWave) oscillator.setPeriodicWave(basicWave)
+    else oscillator.type = layer.waveform
+    oscillator.frequency.value = layerFrequency
     layerGain.gain.value = layer.gain / layerTotal
     oscillator.connect(layerGain)
     layerGain.connect(filterInput)
     oscillator.start(at)
-    oscillator.stop(releaseAt + preset.release + .06)
+    oscillator.stop(Math.max(at, end + .06))
     sources.push(oscillator)
     nodes.push(layerGain)
   }
