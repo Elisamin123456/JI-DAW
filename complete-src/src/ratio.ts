@@ -8,7 +8,7 @@ export const PRIME_COLORS: Record<number, string> = {
   11: '#ffc247',
   13: '#b5b500',
   17: '#ed9877',
-  19: '#4fd6e8',
+  19: '#c8cdd6',
   23: '#5d9bff',
   29: '#e879d4',
   31: '#5ce8b8'
@@ -16,7 +16,7 @@ export const PRIME_COLORS: Record<number, string> = {
 
 const COLOR_NAMES: Record<number, string> = {
   2: '灰色', 3: '红色', 5: '绿色', 7: '紫色', 11: '橙色', 13: '黄绿色', 17: '珊瑚色',
-  19: '天青色', 23: '亮蓝色', 29: '品红色', 31: '薄荷青'
+  19: '灰色', 23: '亮蓝色', 29: '品红色', 31: '薄荷青'
 }
 
 export interface IntervalConnectionStyle {
@@ -36,7 +36,7 @@ const INTERVAL_NAMES = new Map<string, string>([
   ['64/45', '减五度'], ['3/2', '纯五度'], ['8/5', '纯律小六度'], ['5/3', '纯律大六度'],
   ['7/4', '自然七度'], ['15/8', '纯律大七度'], ['2/1', '纯八度'], ['11/8', '第 11 谐音'],
   ['13/8', '第 13 谐音'], ['81/80', '合成逗号'], ['64/63', '七限逗号'], ['33/32', '十一限微分音'],
-  ['17/16', '十七限小二度'], ['32/17', '下行十七限大七度'],
+  ['17/8', '第 17 谐音'], ['17/16', '十七限小二度'], ['32/17', '下行十七限大七度'],
   ['19/16', '十九限小三度'], ['32/19', '下行十九限大六度']
 ])
 
@@ -112,13 +112,14 @@ export function intervalConnectionStyle(ratio: RatioSpec): IntervalConnectionSty
     case 11: return { color: PRIME_COLORS[11], width: 9, childAnchor: down ? 1 : 0, parentAnchor: down ? 0 : 1, middleOffset: 0 }
     case 13: return { color: PRIME_COLORS[13], width: 9, childAnchor: 0, parentAnchor: 0, middleOffset: -16 }
     case 17: return { color: PRIME_COLORS[17], width: 9, childAnchor: 1, parentAnchor: 1, middleOffset: 16 }
+    case 19: return { color: PRIME_COLORS[19], width: 9, childAnchor: 0.62, parentAnchor: 0.62, middleOffset: 0 }
     default: return { color: primeColor(limit), width: 9, childAnchor: .5, parentAnchor: .5, middleOffset: 0 }
   }
 }
 
 export function intervalConnectionAnchors(childBaseX: number, childLength: number, style: IntervalConnectionStyle) {
   const inset = Math.min(style.width / 2, childLength / 2)
-  const at = (anchor: number) => childBaseX + childLength * anchor - Math.sign(anchor - .5) * inset
+  const at = (anchor: number) => childBaseX + Math.max(inset, Math.min(childLength - inset, childLength * anchor))
   return { childX: at(style.childAnchor), parentX: at(style.parentAnchor) }
 }
 
@@ -137,8 +138,9 @@ function octaveReducedKey(ratio: RatioSpec): string {
 
 export function intervalName(ratio?: RatioSpec): string {
   if (!ratio) return '独立基音'
-  const key = octaveReducedKey(ratio)
-  const base = INTERVAL_NAMES.get(key) ?? `${primeLimit(ratio)} 限纯律音程`
+  const [n, d] = normalizeRatio(ratio.numerator, ratio.denominator)
+  const exactKey = ratio.direction === 'up' ? `${n}/${d}` : `${d}/${n}`
+  const base = INTERVAL_NAMES.get(exactKey) ?? INTERVAL_NAMES.get(octaveReducedKey(ratio)) ?? `${primeLimit(ratio)} 限纯律音程`
   return ratio.direction === 'down' && !base.startsWith('下行') ? `下行${base}` : base
 }
 
