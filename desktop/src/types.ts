@@ -1,9 +1,35 @@
+import type { AiBridgeIncomingRequest, AiBridgeInfo, AiChatProgressEvent, AiChatRequest, AiChatResponse } from './ai-types'
+
 export type Direction = 'up' | 'down'
 
 export interface RatioSpec {
   numerator: number
   denominator: number
   direction: Direction
+}
+
+export interface ScaleDegreeNode {
+  id: string
+  /** Omitted for the unique tonic root node (1/1); set for derived nodes linked inside the same definition. */
+  parentId?: string
+  ratio?: RatioSpec
+  label?: string
+}
+
+export interface ScaleDefinition {
+  id: string
+  /** Extensible definition discriminator; currently 'scale'. */
+  kind: 'scale'
+  /** 1-indexed starting bar (>= 1). */
+  bar: number
+  /** Optional user-facing name displayed after "Define:". */
+  name?: string
+  /** Optional per-definition tonic frequency override (Hz); omits to inherit project tuning tonic Hz. */
+  tonicHz?: number
+  /** Optional preset identifier if created from a built-in scale preset. */
+  presetId?: string
+  /** Harmonic tree rooted at the tonic node (1/1). */
+  nodes: ScaleDegreeNode[]
 }
 
 export type DrumVoiceId = 'kick' | 'snare' | 'clap' | 'rim' | 'hat-closed' | 'hat-open' | 'crash' | 'tom-high' | 'tom-mid' | 'tom-low' | `midi-${number}`
@@ -22,11 +48,18 @@ export interface JiNote {
   ratio?: RatioSpec
   /** 可选的单音显示颜色；未设置时沿用界面默认色。 */
   color?: string
+  /** 检查器输入的精确频率在调和时保持有效。 */
+  edoPitchOverride?: boolean
   /** 鼓轨中的固定采样；鼓击不参与纯律音高和比例计算。 */
   drumId?: DrumVoiceId
 }
 
-export type TuningSystem = 'preset' | 'ratio' | 'edo'
+export type TuningSystem = 'preset' | 'ratio' | 'well' | 'regular' | 'edo' | 'cents'
+export type JiPreset = 'duodene' | 'ptolemy' | 'pythagorean' | 'septimal-ji'
+export type WellTemperament = 'werckmeister-iii' | 'kirnberger-iii' | 'vallotti' | 'young-ii'
+export type RegularTemperament =
+  | { preset: 'quarter-comma' | 'third-comma' | 'two-sevenths-comma' | 'septimal-meantone'; fifthCents: number; steps: number }
+  | { preset: 'marvel'; fifthCents: number; thirdCents: number; steps: number }
 
 export interface TuningInterval {
   /** 用户指定的音级标签；为空时使用精确比例或 EDO 步数。 */
@@ -34,6 +67,32 @@ export interface TuningInterval {
   numerator?: number
   denominator?: number
   steps?: number
+  cents?: number
+  /** 显式音级编号，用于保留 Scala 文件的音级顺序。 */
+  scaleDegree?: number
+}
+
+export interface KeyboardMapping {
+  firstKey: number
+  lastKey: number
+  middleKey: number
+  referenceKey: number
+  periodDegree: number
+  /** 空表为线性映射，null 为未映射键。 */
+  degrees: Array<number | null>
+  /** 非周期调律的绝对频率表，按 MIDI 键号排列。 */
+  keyFrequencies?: Array<number | null>
+}
+
+export interface TuningSettings {
+  jiPreset?: JiPreset
+  wellPreset?: WellTemperament
+  regularTemperament?: RegularTemperament
+  periodRatio?: [number, number]
+  periodCents?: number
+  /** 有键位映射时为参考键频率，否则为调律基音频率。 */
+  referenceHz?: number
+  keyboardMapping?: KeyboardMapping
 }
 
 export interface JiAnnotation {
@@ -51,6 +110,9 @@ export interface InstrumentState {
   synthId?: string
   path?: string
   programIndex: number
+  /** MIDI patch numbers are independent of SoundFont preset list indexes. */
+  midiProgram?: number
+  midiBank?: number
   programName?: string
   bank?: number
   missing?: boolean
@@ -71,6 +133,64 @@ export interface AudioClip {
   missing?: boolean
 }
 
+export interface TrackEqSettings {
+  enabled?: boolean
+  lowCut?: number
+  low: number
+  lowFreq?: number
+  mid: number
+  midFreq?: number
+  midQ?: number
+  high: number
+  highFreq?: number
+}
+
+export interface TrackCompressorSettings {
+  enabled: boolean
+  threshold: number
+  ratio: number
+  attack: number
+  release: number
+  makeup: number
+}
+
+export interface TrackDriveSettings {
+  enabled: boolean
+  amount: number
+  tone: number
+  mix: number
+}
+
+export type DelayDivision = '1/16' | '1/8' | '1/8d' | '1/4' | '1/4d' | '1/3' | '1/2'
+
+export interface TrackDelaySettings {
+  enabled: boolean
+  sync: boolean
+  division: DelayDivision
+  timeMs: number
+  feedback: number
+  damping: number
+  pingPong: boolean
+  mix: number
+}
+
+export type ReverbSpace = 'chamber' | 'hall' | 'air' | 'plate'
+
+export interface TrackReverbSettings {
+  enabled?: boolean
+  space?: ReverbSpace
+  preDelay?: number
+  damping?: number
+  mix: number
+  decay: number
+}
+
+export interface MasterSettings {
+  volume: number
+  limiterEnabled: boolean
+  limiterThreshold: number
+}
+
 export interface Track {
   id: string
   type?: 'instrument' | 'audio' | 'drum'
@@ -78,8 +198,11 @@ export interface Track {
   color: string
   volume: number
   pan: number
-  eq?: { low: number; mid: number; high: number }
-  reverb?: { mix: number; decay: number }
+  eq?: TrackEqSettings
+  compressor?: TrackCompressorSettings
+  drive?: TrackDriveSettings
+  delay?: TrackDelaySettings
+  reverb?: TrackReverbSettings
   drumVolumes?: Partial<Record<DrumVoiceId, number>>
   muted: boolean
   solo: boolean
@@ -90,7 +213,8 @@ export interface Track {
   audioClips: AudioClip[]
 }
 
-export interface JiProject {
+export interface JiProject extends TuningSettings {
+  scaleDefinitions?: ScaleDefinition[]
   version: 2
   name: string
   bpm: number
@@ -99,10 +223,13 @@ export interface JiProject {
   bars: number
   loop: boolean
   metronome: boolean
-  /** 是否在播放与导出时应用八分音符 Swing。 */
+  /** 是否在播放与导出时应用 Swing。 */
   swingEnabled: boolean
   /** Swing 强度：0 为直拍，100 为最强延迟。 */
   swingAmount: number
+  /** Swing 作用拍位：默认八分音符（eighth），可选十六分音符（sixteenth）。 */
+  swingDivision?: 'eighth' | 'sixteenth'
+  tuningName?: string
   /** 十二个半音相对所选主音的纯律比例，从主音到大七度排列。 */
   pitchRatios: Array<[number, number]>
   /** 固定调式十二个音级的自定义名称；空项沿用默认拼写。 */
@@ -119,12 +246,15 @@ export interface JiProject {
   harmonizeRatiosToEdo: boolean
   /** 自由调律的音程列表；基音 1/1（或 0 步）始终隐含存在。 */
   tuningIntervals: TuningInterval[]
+  /** 主总线音量与防削波限制保护。 */
+  master?: MasterSettings
   tracks: Track[]
 }
 
 export interface DesktopFileResult {
   path: string
   name?: string
+  companions?: DesktopFileResult[]
   text?: string
   bytes?: Uint8Array | { data: number[] }
 }
@@ -140,11 +270,19 @@ export interface DesktopBridge {
   saveDiagnosticLog?(payload: { name: string; text: string }): Promise<{ path: string } | null>
   resolveAsset?(payload: { path?: string; name: string; projectPath?: string; kind: 'sf2' | 'audio' }): Promise<{ path: string } | null>
   saveProject(payload: { path?: string; name: string; text: string }): Promise<{ path: string } | null>
-  saveTuning(payload: { name: string; text: string }): Promise<{ path: string } | null>
+  saveMusicXml?(payload: { name: string; text: string }): Promise<{ path: string } | null>
+  saveTuning(payload: { name: string; text: string; format?: 'jituning' | 'scl' | 'kbm' | 'tun' }): Promise<{ path: string } | null>
   openSf2(): Promise<DesktopFileResult | null>
   readSf2(path: string): Promise<DesktopFileResult | null>
   readAudio(path: string): Promise<DesktopFileResult | null>
-  readBuiltinSound(path: string): Promise<DesktopFileResult | null>
+  readBuiltinSound(relativePath: string): Promise<DesktopFileResult | null>
+  hasBuiltinSound?: (relativePath: string) => Promise<boolean>
+  aiChat?(payload: AiChatRequest): Promise<AiChatResponse>
+  aiCancel?(requestId: string): Promise<void>
+  onAiChatProgress?(handler: (event: AiChatProgressEvent) => void): () => void
+  aiBridgeInfo?(): Promise<AiBridgeInfo>
+  onAiBridgeRequest?(handler: (request: AiBridgeIncomingRequest) => void): () => void
+  aiBridgeRespond?(response: { id: string; ok: boolean; status?: number; data?: unknown; error?: string }): void
 }
 
 declare global {

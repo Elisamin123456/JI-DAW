@@ -1,17 +1,31 @@
-import { AudioEngine, BUILTIN_INSTRUMENTS } from './audio'
+import { AudioEngine, retainAudioClipSources } from './audio'
+import { NoteViewportIndex } from './viewport-index'
+import { meter, parseSignature, projectBarsForContent } from './timing'
+import { parseTuningInterval } from './xenharmonic'
 import defaultProjectText from '../东方旧作音色预制.jidaw?raw'
-import { BUNDLED_SOUNDFONTS, bundledSoundfontId, defaultSf2Instrument, type BundledSoundfontId } from './soundfonts'
-import { CHORD_PRESETS, createChordNotes } from './chords'
-import { DRUM_KITS, DRUM_VOICES, drumKit, drumVoice, drumVoiceFromMidi, midiDrumVoice } from './drums'
-import { drumLevel, eqSettings, reverbSettings, levelText } from './mixer'
+import { BUNDLED_SOUNDFONTS, setSf2Program, type BundledSoundfontId } from './soundfonts'
+import { buildChordHarmonicGraph, CHORD_PRESETS, createChordNotes } from './chords'
+import { DRUM_KITS, DRUM_VOICES, drumKit, drumVoice, drumVoiceForNote, drumVoiceFromMidi } from './drums'
+import { drumLevel, levelText, masterSettings } from './mixer'
+import { StudioMixerController } from './mixer-ui'
+import { AiDrawerController } from './ai-drawer'
 import { parseMidi } from './midi'
+import { midiImportTracks } from './midi-import'
+import { exportMusicXml, parseMusicXml } from './musicxml'
+import { exportKbm, exportScl, exportTun, parseKbm, parseScl, parseTun, tuningDefinitionSource } from './tuning-formats'
+import { createEffectiveNoteFrequency, indexNoteRelationships, ratioDescendants, recalculateRatioDescendants, resolveFrequencyEdit } from './note-relationships'
+import { deserializeProject, normalizeTuningDefinition, sanitizePitchNames, sanitizeProject, sanitizeRegularTemperament, sanitizeSignature, sanitizeTuningSettings, serializeProject, type TuningDefinition } from './project-codec'
+import { ProjectStore } from './project-store'
+import { BUILTIN_INSTRUMENTS, makeDrumTrack, makeTrack, MIN_NOTE_DURATION, uid } from './project-tracks'
 import { exportMidi } from './midi-export'
 import { ExportLog, lastExportLog } from './export-log'
-import { intervalConnectionStyle, parseRatio, primeLimit, ratioValue } from './ratio'
+import { intervalConnectionAnchors, intervalConnectionStyle, parseRatio, primeLimit, ratioValue } from './ratio'
 import { DEFAULT_SYNTH_ID, SYNTH_INSTRUMENTS, synthPreset } from './synth'
 import { decodeTrackCode, encodeTrackCode, type TrackCodePayload } from './track-code'
-import { edoGridPosition, edoHarmonizationActive, generateTwelveToneRatios, isLegacyPitchRatios, nearestEdoGridFrequency, nearestTunedFrequency, PITCH_MODES, pitchNameForOffset, ratioEdoSteps, tunedFrequencyForMidiPitch, tuningPitches, customPitchName, tuningFrequencyName, tuningNoteName } from './tuning'
-import type { AudioClip, JiAnnotation, JiNote, JiProject, RatioSpec, Track, TuningInterval, TuningSystem } from './types'
+import { edoGridPosition, edoHarmonizationActive, generateTwelveToneRatios, intervalQualityMarker, JI_PRESET_NAMES, LEGACY_C4, nearestTunedFrequency, pitchNameForOffset, tuningPitches, customPitchName, tuningFrequencyName, tuningGrid, tuningHarmonizationActive, tuningIntervalRatio, tuningNoteName, tuningPeriod, tuningTonicFrequency, type IntervalQualityMarker } from './tuning'
+import { buildPresetScaleNodes, createScaleDefinition, effectiveScaleDefinitions, resolveScaleNodes, SCALE_PRESETS, scaleDefinitionSegments, scaleGuideLinesForDefinition, snapFrequencyAtBeat } from './scale-definitions'
+import { defaultRegularTemperament, REGULAR_TEMPERAMENT_NAMES, regularPrimeCents, temperedRatioCents, WELL_TEMPERAMENT_NAMES, wellTemperamentCents } from './temperament'
+import type { AudioClip, JiAnnotation, JiNote, JiProject, RatioSpec, RegularTemperament, ScaleDefinition, ScaleDegreeNode, Track, TuningInterval, TuningSystem, WellTemperament } from './types'
 
 const $ = <T extends HTMLElement = HTMLInputElement>(selector: string): T => {
   const element = document.querySelector<T>(selector)
@@ -19,7 +33,6 @@ const $ = <T extends HTMLElement = HTMLInputElement>(selector: string): T => {
   return element
 }
 const clamp = (min: number, value: number, max: number) => Math.min(max, Math.max(min, value))
-const uid = (prefix: string) => `${prefix}-${crypto.randomUUID()}`
 const escapeHtml = (value: string) => value.replace(/[&<>'"]/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', "'": '&#39;', '"': '&quot;' })[char]!)
 const RICH_TAGS = new Set(['B', 'STRONG', 'I', 'EM', 'U', 'S', 'STRIKE', 'BR', 'DIV', 'P', 'UL', 'OL', 'LI', 'A', 'H1', 'H2', 'H3', 'SPAN', 'FONT'])
 function sanitizeRichText(value: string): string {
@@ -43,97 +56,45 @@ function sanitizeRichText(value: string): string {
   }
   return template.innerHTML
 }
-const TRACK_COLORS = ['#f2b24d', '#69aef5', '#ab87ef', '#73d398', '#f27992', '#6fd2d9', '#d08bd5']
-const MIN_NOTE_DURATION = 1 / 32
-const SUPPORTED_SNAPS = [0, 1 / 32, 1 / 16, 1 / 12, 1 / 8, 1 / 6, 1 / 4, 1 / 3, 1 / 2, 2 / 3, 1, 2]
-function sanitizeSnap(value: unknown): number {
-  const candidate = Number(value)
-  return SUPPORTED_SNAPS.find(option => Math.abs(option - candidate) < 1e-9) ?? 1
-}
 const INTERVAL_PRESETS: Record<number, Array<[string, string]>> = {
   3: [['9/8', '大全音'], ['4/3', '纯四度'], ['3/2', '纯五度']],
   5: [['10/9', '小全音'], ['6/5', '纯律小三度'], ['5/4', '纯律大三度'], ['8/5', '纯律小六度'], ['5/3', '纯律大六度'], ['9/5', '纯律小七度']],
   7: [['8/7', '七限全音'], ['7/6', '七限小三度'], ['9/7', '七限大三度'], ['7/5', '七限增四度'], ['10/7', '七限减五度'], ['7/4', '谐七度']],
   11: [['12/11', '十一限小二度'], ['11/10', '十一限中二度'], ['11/9', '十一限中三度'], ['14/11', '十一限大三度'], ['11/8', '十一谐音四度'], ['16/11', '十一限减五度'], ['11/7', '十一限小六度'], ['18/11', '十一限中六度'], ['20/11', '十一限中七度'], ['11/6', '十一限大七度']],
-  13: [['14/13', '十三限小二度'], ['13/12', '十三限中二度'], ['13/11', '十三限小三度'], ['16/13', '十三限大三度'], ['13/10', '十三限四度'], ['18/13', '十三限增四度'], ['13/9', '十三限减五度'], ['20/13', '十三限五度'], ['13/8', '十三限小六度'], ['22/13', '十三限大六度'], ['24/13', '十三限中七度'], ['13/7', '十三限大七度']]
+  13: [['14/13', '十三限小二度'], ['13/12', '十三限中二度'], ['13/11', '十三限小三度'], ['16/13', '十三限大三度'], ['13/10', '十三限四度'], ['18/13', '十三限增四度'], ['13/9', '十三限减五度'], ['20/13', '十三限五度'], ['13/8', '十三限小六度'], ['22/13', '十三限大六度'], ['24/13', '十三限中七度'], ['13/7', '十三限大七度']],
+  17: [['17/8', '第 17 谐音'], ['32/17', '十七限大七度（utonal）']],
+  19: [['19/16', '十九限小三度'], ['32/19', '十九限大六度（utonal）']]
 }
-const PRIME_DEFAULT_RATIOS: Record<number, string> = { 2: '2/1', 3: '3/2', 5: '5/4', 7: '7/4', 11: '11/8', 13: '13/8' }
+const PRIME_DEFAULT_RATIOS: Record<number, string> = { 2: '2/1', 3: '3/2', 5: '5/4', 7: '7/4', 11: '11/8', 13: '13/8', 17: '17/8', 19: '19/16' }
 const DEFAULT_INTERVAL_RATIOS = new Set(Object.values(PRIME_DEFAULT_RATIOS))
 const audio = new AudioEngine()
 const DEFAULT_TUNING_KEY = 'ji-daw-default-tuning-v1'
 
-interface TuningDefinition {
-  version: 1
-  name?: string
-  tonic: number
-  system: TuningSystem
-  mode: string
-  edo: number
-  harmonizeRatiosToEdo: boolean
-  intervals: TuningInterval[]
-  pitchNames?: string[]
-}
-
 let scalePresetNames: string[] = []
-function sanitizePitchNames(raw: unknown): string[] {
-  return Array.from({ length: 12 }, (_, index) => Array.isArray(raw) && typeof raw[index] === 'string' ? raw[index].trim().slice(0, 80) : '')
-}
-
-function tuningGcd(left: number, right: number): number {
-  let a = Math.abs(Math.trunc(left)), b = Math.abs(Math.trunc(right))
-  while (b) [a, b] = [b, a % b]
-  return a || 1
-}
-
-function sanitizeTuningIntervals(raw: unknown, system: TuningSystem, edo: number): TuningInterval[] {
-  if (system === 'preset' || !Array.isArray(raw)) return []
-  const result: TuningInterval[] = [], keys = new Set<string>()
-  for (const value of raw.slice(0, 512)) {
-    const source = value as TuningInterval
-    if (system === 'ratio') {
-      const rawNumerator = Number(source.numerator), rawDenominator = Number(source.denominator)
-      if (!Number.isFinite(rawNumerator) || !Number.isFinite(rawDenominator) || rawNumerator <= 0 || rawDenominator <= 0) continue
-      let numerator = clamp(1, Math.round(rawNumerator), 1_000_000_000)
-      let denominator = clamp(1, Math.round(rawDenominator), 1_000_000_000)
-      const divisor = tuningGcd(numerator, denominator); numerator /= divisor; denominator /= divisor
-      const ratio = numerator / denominator, key = `${numerator}/${denominator}`
-      if (ratio <= 1 || ratio >= 2 || keys.has(key)) continue
-      keys.add(key); result.push({ numerator, denominator, name: typeof source.name === 'string' ? source.name.trim().slice(0, 80) : undefined })
-    } else {
-      const steps = Math.round(Number(source.steps))
-      const key = String(steps)
-      if (!Number.isFinite(steps) || steps <= 0 || steps >= edo || keys.has(key)) continue
-      keys.add(key); result.push({ steps, name: typeof source.name === 'string' ? source.name.trim().slice(0, 80) : undefined })
-    }
-  }
-  return result.sort((left, right) => system === 'ratio'
-    ? (left.numerator! / left.denominator!) - (right.numerator! / right.denominator!)
-    : left.steps! - right.steps!)
-}
-
-function normalizeTuningDefinition(raw: unknown): TuningDefinition {
-  if (!raw || typeof raw !== 'object') throw new Error('调律表格式无效')
-  const source = raw as Partial<TuningDefinition>
-  if (source.version !== undefined && source.version !== 1) throw new Error('不支持的调律表版本')
-  const system: TuningSystem = source.system === 'ratio' || source.system === 'edo' ? source.system : 'preset'
-  const mode = typeof source.mode === 'string' && PITCH_MODES[source.mode] ? source.mode : 'chromatic'
-  const edo = clamp(2, Math.round(Number(source.edo) || 12), 9999)
-  if (system !== 'preset' && !Array.isArray(source.intervals)) throw new Error('自由调律缺少音程列表')
-  const intervals = sanitizeTuningIntervals(source.intervals, system, edo)
-  if (system !== 'preset' && intervals.length !== source.intervals!.length) throw new Error('调律表包含无效或重复音程')
-  return {
-    version: 1, name: typeof source.name === 'string' ? source.name.slice(0, 80) : undefined,
-    tonic: clamp(0, Math.round(Number(source.tonic) || 0), 11), system, mode, edo,
-    harmonizeRatiosToEdo: Boolean(source.harmonizeRatiosToEdo),
-    intervals, pitchNames: sanitizePitchNames(source.pitchNames)
-  }
-}
 
 function loadDefaultTuning(): TuningDefinition | null {
-  try { const stored = localStorage.getItem(DEFAULT_TUNING_KEY); return stored ? normalizeTuningDefinition(JSON.parse(stored)) : null } catch { return null }
+  return store.readSetting(DEFAULT_TUNING_KEY, text => normalizeTuningDefinition(JSON.parse(text)))
+}
+
+function projectTuningDefinition(target: JiProject): TuningDefinition {
+  return {
+    version: 1, name: target.tuningName, tonic: target.pitchTonic, system: target.tuningSystem, mode: target.pitchMode,
+    edo: target.tuningEdo, harmonizeRatiosToEdo: target.harmonizeRatiosToEdo, intervals: target.tuningIntervals,
+    pitchNames: target.pitchNames, pitchRatios: target.tuningSystem === 'preset' ? target.pitchRatios : undefined,
+    ...sanitizeTuningSettings(target)
+  }
 }
 
 function applyTuningDefinition(target: JiProject, definition: TuningDefinition): void {
+  const settings = sanitizeTuningSettings(definition)
+  target.tuningName = definition.name
+  target.jiPreset = settings.jiPreset
+  target.wellPreset = settings.wellPreset
+  target.regularTemperament = settings.regularTemperament
+  target.periodRatio = settings.periodRatio
+  target.periodCents = settings.periodCents
+  target.referenceHz = settings.referenceHz
+  target.keyboardMapping = settings.keyboardMapping
   target.pitchTonic = definition.tonic
   target.tuningSystem = definition.system
   target.tuningEdo = definition.edo
@@ -141,32 +102,8 @@ function applyTuningDefinition(target: JiProject, definition: TuningDefinition):
   target.tuningIntervals = definition.intervals.map(interval => ({ ...interval }))
   target.pitchNames = sanitizePitchNames(definition.pitchNames)
   target.pitchMode = definition.mode
-  if (definition.system === 'preset') target.pitchRatios = generateTwelveToneRatios(definition.mode)
-  recalculateProjectRatioNotes(target)
-}
-
-function recalculateRatioDescendants(target: JiProject, track: Track, parentId: string, visited = new Set<string>()): void {
-  if (visited.has(parentId)) return
-  visited.add(parentId)
-  const parent = track.notes.find(note => note.id === parentId)
-  if (!parent) return
-  for (const child of track.notes) if (child.parentId === parentId) {
-    if (child.ratio) child.frequency = parent.frequency * ratioValue(child.ratio)
-    recalculateRatioDescendants(target, track, child.id, visited)
-  }
-}
-
-function recalculateProjectRatioNotes(target: JiProject): void {
-  for (const track of target.tracks) {
-    if ((track.type ?? 'instrument') !== 'instrument') continue
-    const noteIds = new Set(track.notes.map(note => note.id))
-    const roots = track.notes.filter(note => !note.parentId || !note.ratio || !noteIds.has(note.parentId))
-    for (const root of roots) recalculateRatioDescendants(target, track, root.id)
-  }
-}
-
-function makeTrack(index: number, name = `轨道 ${index + 1}`): Track {
-  return { id: uid('track'), type: 'instrument', name, color: TRACK_COLORS[index % TRACK_COLORS.length], volume: .8, pan: 0, muted: false, solo: false, height: 78, instrument: defaultSf2Instrument(), notes: [], annotations: [], audioClips: [] }
+  if (definition.pitchRatios) target.pitchRatios = definition.pitchRatios.map(([n, d]) => [n, d])
+  else if (definition.system === 'preset' && !settings.jiPreset) target.pitchRatios = generateTwelveToneRatios(definition.mode)
 }
 
 function makeAudioTrack(index: number, fileName: string, path?: string): Track {
@@ -177,130 +114,58 @@ function makeAudioTrack(index: number, fileName: string, path?: string): Track {
   return track
 }
 
-function makeDrumTrack(index: number, name = '鼓组'): Track {
-  const track = makeTrack(index, name)
-  track.type = 'drum'
-  track.color = '#e58b72'
-  track.instrument = defaultSf2Instrument(true)
-  return track
-}
+const freshDefaultProjects = new WeakSet<JiProject>()
 
 function makeProject(): JiProject {
   const tracks = [makeTrack(0, '和声'), makeTrack(1, '低音'), makeTrack(2, '旋律')]
-  const created: JiProject = { version: 2, name: '我的纯律工程', bpm: 120, signature: '4/4', snap: 1, bars: 16, loop: true, metronome: false, swingEnabled: false, swingAmount: 50, pitchRatios: generateTwelveToneRatios('chromatic'), pitchMode: 'chromatic', pitchTonic: 0, tuningSystem: 'preset', tuningEdo: 12, harmonizeRatiosToEdo: false, tuningIntervals: [], tracks }
+  const created: JiProject = { version: 2, name: '我的纯律工程', bpm: 120, signature: '4/4', snap: 1, bars: 16, loop: true, metronome: false, swingEnabled: false, swingAmount: 50, pitchRatios: generateTwelveToneRatios('chromatic'), jiPreset: 'duodene', pitchMode: 'chromatic', pitchTonic: 0, tuningSystem: 'preset', tuningEdo: 12, harmonizeRatiosToEdo: false, tuningIntervals: [], scaleDefinitions: [], tracks }
   const defaultTuning = loadDefaultTuning(); if (defaultTuning) applyTuningDefinition(created, defaultTuning)
   return created
 }
 
-function sanitizeProject(raw: unknown): JiProject {
-  if (!raw || typeof raw !== 'object') throw new Error('工程文件格式无效')
-  const input = raw as Partial<JiProject>
-  if (input.version !== 2 || !Array.isArray(input.tracks)) throw new Error('仅支持第 2 版工程')
-  const pitchMode = typeof input.pitchMode === 'string' && PITCH_MODES[input.pitchMode] ? input.pitchMode : 'chromatic'
-  const generatedRatios = generateTwelveToneRatios(pitchMode)
-  let pitchRatios = Array.isArray(input.pitchRatios) && input.pitchRatios.length === 12
-    ? input.pitchRatios.map((rawRatio, index) => {
-      const n = Math.max(1, Math.round(Number(rawRatio?.[0]) || generatedRatios[index][0]))
-      const d = Math.max(1, Math.round(Number(rawRatio?.[1]) || generatedRatios[index][1]))
-      return [n, d] as [number, number]
-    })
-    : generatedRatios
-  if (isLegacyPitchRatios(pitchRatios)) pitchRatios = generatedRatios
-  const tuningSystem: TuningSystem = input.tuningSystem === 'ratio' || input.tuningSystem === 'edo' ? input.tuningSystem : 'preset'
-  const tuningEdo = clamp(2, Math.round(Number(input.tuningEdo) || 12), 9999)
-  const tuningIntervals = sanitizeTuningIntervals(input.tuningIntervals, tuningSystem, tuningEdo)
-  const project: JiProject = {
-    version: 2, name: typeof input.name === 'string' ? input.name.slice(0, 120) : '未命名工程',
-    bpm: clamp(20, Number(input.bpm) || 120, 400), signature: ['4/4', '3/4', '5/4', '6/8', '7/8'].includes(input.signature ?? '') ? input.signature! : '4/4',
-    snap: sanitizeSnap(input.snap),
-    bars: clamp(4, Math.round(Number(input.bars) || 16), 256), loop: input.loop !== false, metronome: Boolean(input.metronome),
-    swingEnabled: Boolean(input.swingEnabled), swingAmount: clamp(0, Number.isFinite(Number(input.swingAmount)) ? Number(input.swingAmount) : 50, 100),
-    pitchRatios, pitchMode, pitchNames: sanitizePitchNames(input.pitchNames),
-    pitchTonic: clamp(0, Math.round(Number(input.pitchTonic) || 0), 11), tuningSystem, tuningEdo,
-    harmonizeRatiosToEdo: Boolean(input.harmonizeRatiosToEdo), tuningIntervals, tracks: []
-  }
-  project.tracks = input.tracks.slice(0, 64).map((rawTrack, index) => {
-    const source = rawTrack as Track
-    const builtinId = source.instrument?.builtinId || 'salamander-piano'
-    const builtin = BUILTIN_INSTRUMENTS.find(item => item.id === builtinId) || BUILTIN_INSTRUMENTS[0]
-    const track: Track = {
-      id: typeof source.id === 'string' ? source.id : uid('track'), name: typeof source.name === 'string' ? source.name.slice(0, 80) : `轨道 ${index + 1}`,
-      type: source.type === 'audio' ? 'audio' : source.type === 'drum' || source.instrument?.bank === 128 ? 'drum' : 'instrument',
-      color: /^#[0-9a-f]{6}$/i.test(source.color ?? '') ? source.color : TRACK_COLORS[index % TRACK_COLORS.length],
-      volume: clamp(0, Number(source.volume) || 0, 1.25), pan: clamp(-1, Number(source.pan) || 0, 1), muted: Boolean(source.muted), solo: Boolean(source.solo), height: clamp(56, Number(source.height) || 78, 280),
-      eq: eqSettings(source), reverb: reverbSettings(source),
-      drumVolumes: Object.fromEntries([...DRUM_VOICES, ...Array.from({ length: 128 }, (_, midi) => midiDrumVoice(midi))].filter(voice => source.drumVolumes?.[voice.id] !== undefined).map(voice => [voice.id, drumLevel(source, voice.id)])),
-      instrument: source.type === 'drum' && source.instrument?.kind !== 'sf2'
-        ? { kind: 'synth', synthId: drumKit(source.instrument?.synthId).id, name: drumKit(source.instrument?.synthId).name, programIndex: 0 }
-        : source.instrument?.kind === 'sf2'
-          ? { kind: 'sf2', name: String(source.instrument.name || 'SoundFont'), path: source.instrument.path, bundledId: bundledSoundfontId(source.instrument), programIndex: Math.max(0, Math.round(source.instrument.programIndex || 0)), programName: source.instrument.programName, bank: source.instrument.bank, missing: true }
-          : source.instrument?.kind === 'synth'
-            ? { kind: 'synth', synthId: synthPreset(source.instrument.synthId).id, name: synthPreset(source.instrument.synthId).name, programIndex: 0 }
-            : { kind: 'builtin', builtinId: builtin.id, name: builtin.name, programIndex: 0 }, notes: [], annotations: [], audioClips: []
-    }
-    track.notes = Array.isArray(source.notes) ? source.notes.slice(0, 10000).map(rawNote => {
-      const note = rawNote as JiNote
-      let ratio: RatioSpec | undefined
-      if (track.type !== 'drum' && note.ratio) ratio = parseRatio(note.ratio.numerator, note.ratio.denominator, note.ratio.direction === 'down' ? 'down' : 'up')
-      const voice = track.type === 'drum' ? track.instrument.kind === 'sf2'
-        ? midiDrumVoice(note.drumId ? drumVoice(note.drumId).midi : clamp(0, Math.round(69 + 12 * Math.log2((Number(note.frequency) || 440) / 440)), 127))
-        : drumVoice(note.drumId) : null
-      return {
-        id: typeof note.id === 'string' ? note.id : uid('note'), trackId: track.id,
-        beat: Math.max(0, Number(note.beat) || 0), duration: Math.max(MIN_NOTE_DURATION, Number(note.duration) || 1),
-        frequency: voice ? 440 * 2 ** ((voice.midi - 69) / 12) : clamp(8, Number(note.frequency) || 440, 24000), velocity: clamp(0, Number.isFinite(Number(note.velocity)) ? Number(note.velocity) : .8, 1),
-        muted: Boolean(note.muted), ghost: track.type === 'drum' ? false : Boolean(note.ghost), parentId: track.type === 'drum' ? undefined : typeof note.parentId === 'string' ? note.parentId : undefined, ratio: track.type === 'drum' ? undefined : ratio,
-        color: /^#[0-9a-f]{6}$/i.test(note.color ?? '') ? note.color : undefined, drumId: voice?.id
-      }
-    }) : []
-    track.annotations = Array.isArray(source.annotations) ? source.annotations.slice(0, 1000).map(rawAnnotation => {
-      const annotation = rawAnnotation as JiAnnotation
-      return {
-        id: typeof annotation.id === 'string' ? annotation.id : uid('annotation'), trackId: track.id,
-        beat: Math.max(0, Number(annotation.beat) || 0), frequency: clamp(8, Number(annotation.frequency) || 440, 24000),
-        html: typeof annotation.html === 'string' ? sanitizeRichText(annotation.html) : ''
-      }
-    }).filter(annotation => annotation.html) : []
-    track.audioClips = Array.isArray(source.audioClips) ? source.audioClips.slice(0, 256).map(rawClip => {
-      const clip = rawClip as AudioClip
-      return {
-        id: typeof clip.id === 'string' ? clip.id : uid('audio'), trackId: track.id,
-        name: typeof clip.name === 'string' ? clip.name.slice(0, 240) : '音频片段', path: typeof clip.path === 'string' ? clip.path : undefined,
-        beat: Math.max(0, Number(clip.beat) || 0), sourceDuration: Math.max(0, Number(clip.sourceDuration) || 0),
-        offsetSeconds: Math.max(0, Number(clip.offsetSeconds) || 0), gain: clamp(0, Number.isFinite(Number(clip.gain)) ? Number(clip.gain) : 1, 2), missing: true
-      }
-    }) : []
-    if (track.type === 'audio') { track.notes = []; track.annotations = [] }
-    return track
-  })
-  if (!project.tracks.length) project.tracks.push(makeTrack(0))
-  recalculateProjectRatioNotes(project)
-  return project
-}
-
 function makeDefaultProject(): JiProject {
-  const created = sanitizeProject(JSON.parse(defaultProjectText))
+  const created = deserializeProject(defaultProjectText)
+  created.scaleDefinitions = []
   for (const track of created.tracks) {
     track.id = uid('track')
     const noteIds = new Map(track.notes.map(note => [note.id, uid('note')]))
-    for (const note of track.notes) { note.trackId = track.id; note.parentId = note.parentId ? noteIds.get(note.parentId) : undefined; note.id = noteIds.get(note.id)! }
+    for (const note of track.notes) { note.trackId = track.id; note.parentId = note.parentId ? noteIds.get(note.parentId) ?? note.parentId : undefined; note.id = noteIds.get(note.id)! }
     for (const annotation of track.annotations) { annotation.id = uid('annotation'); annotation.trackId = track.id }
     for (const clip of track.audioClips) { clip.id = uid('audio'); clip.trackId = track.id }
   }
+  freshDefaultProjects.add(created)
   return created
 }
 
-function loadAutosave(): JiProject | null {
-  try { const value = localStorage.getItem('ji-daw-autosave-v2'); return value ? sanitizeProject(JSON.parse(value)) : null } catch { return null }
+const store = new ProjectStore(makeDefaultProject, {
+  storage: () => window.localStorage,
+  onStorageError: () => toast('本机存储写入失败，当前工程仍可编辑并手动保存。', true)
+})
+let project = store.project
+const browserAudioFiles = new Map<string, File>()
+const importingAudioTracks = new Set<Track>()
+
+function replaceProject(next: JiProject, preserveHistory = false): void {
+  cancelPointerGesture?.()
+  editingScaleId = null; activeScaleTrack = null; savedPianoView = null
+  store.replace(next, preserveHistory)
+  project = store.project
+  if (!preserveHistory) retainAudioClipSources(project.tracks, browserAudioFiles)
+  importingAudioTracks.clear()
+  audio.retainAudioClips(preserveHistory || !window.desktop ? project.tracks : [])
 }
 
-let project = loadAutosave() ?? makeDefaultProject()
 let projectPath: string | undefined
 let activeTrackId = project.tracks[0].id
 let selectedNoteId: string | null = null
 let selectedNoteIds = new Set<string>()
-let activeTool: 'pen' | 'select' | 'text' = 'pen'
+let selectedScaleIds = new Set<string>()
+let activeTool: 'pen' | 'define' | 'select' | 'text' = 'pen'
+let editingScaleId: string | null = null
+let activeScaleTrack: Track | null = null
+let savedPianoView: { offsetX: number; offsetY: number; scale: number } | null = null
 let controlHeld = false
+let showNoteNames = false
 let globalPianoMode = false
 let selectionBox: { x1: number; y1: number; x2: number; y2: number } | null = null
 let currentBeat = 0
@@ -311,14 +176,16 @@ let editingAnnotationId: string | null = null
 let annotationSelection: Range | null = null
 let annotationOriginalHtml = ''
 let annotationWasNew = false
-let dirty = false
 let toastTimer = 0
 let clipboardNotes: JiNote[] | null = null
+let clipboardScales: ScaleDefinition[] | null = null
 let clipboardTrackType: Track['type'] = 'instrument'
-const history: string[] = []
-const future: string[] = []
 const view = { offsetX: 80, offsetY: 0, scale: 1 }
 let renderedOffsetX = view.offsetX
+let pianoRenderFrame: number | undefined
+let movingNotes: { track: Track; notes: ReadonlySet<JiNote> } | undefined
+const viewportIndexes = new WeakMap<Track, { notes: JiNote[]; count: number; index: NoteViewportIndex }>()
+let globalDisplayTrack: Track | undefined
 
 const trackRows = $('#track-rows')
 const overviewScroll = $('#overview-scroll')
@@ -330,47 +197,113 @@ const pianoSvg = $('#piano-svg') as unknown as SVGSVGElement
 const pianoRuler = $('#piano-ruler')
 const pianoRulerContent = $('#piano-ruler-content')
 
-function beatsPerBar(): number { const [top, bottom] = project.signature.split('/').map(Number); return top * 4 / bottom }
+function beatsPerBar(): number { return meter(project.signature).barLength }
 function totalBeats(): number { return project.bars * beatsPerBar() }
-function activeTrack(): Track { return project.tracks.find(track => track.id === activeTrackId) ?? project.tracks[0] }
-function effectiveNoteFrequency(note: JiNote, track: Track, cache = new Map<string, number>(), visiting = new Set<string>()): number {
-  if ((track.type ?? 'instrument') !== 'instrument' || !edoHarmonizationActive(project)) return note.frequency
-  const cached = cache.get(note.id); if (cached !== undefined) return cached
-  if (visiting.has(note.id)) return nearestEdoGridFrequency(note.frequency, project)
-  visiting.add(note.id)
-  const parent = note.parentId && note.ratio ? track.notes.find(item => item.id === note.parentId) : undefined
-  const frequency = parent && note.ratio
-    ? effectiveNoteFrequency(parent, track, cache, visiting) * 2 ** (ratioEdoSteps(note.ratio, project) / project.tuningEdo)
-    : nearestEdoGridFrequency(note.frequency, project)
-  visiting.delete(note.id); cache.set(note.id, frequency)
-  return frequency
+function realActiveTrack(): Track { return project.tracks.find(track => track.id === activeTrackId) ?? project.tracks[0] }
+function editingScaleDefinition(): ScaleDefinition | undefined {
+  return editingScaleId ? (project.scaleDefinitions ?? []).find(item => item.id === editingScaleId) : undefined
+}
+function rebuildActiveScaleTrack(): Track | null {
+  const definition = editingScaleDefinition()
+  if (!definition) { activeScaleTrack = null; return null }
+  const owner = realActiveTrack()
+  const tonicHz = definition.tonicHz ?? tuningTonicFrequency(project)
+  const resolved = resolveScaleNodes(definition.nodes, tonicHz)
+  activeScaleTrack = {
+    ...owner,
+    id: '__scale_edit__',
+    type: 'instrument',
+    name: definition.name || '调式定义',
+    notes: resolved.map(node => ({
+      id: node.id,
+      trackId: '__scale_edit__',
+      beat: 0,
+      duration: 1,
+      frequency: node.frequency,
+      velocity: .82,
+      parentId: node.parentId,
+      ratio: node.ratio ? { ...node.ratio } : undefined
+    })),
+    annotations: [],
+    audioClips: []
+  }
+  return activeScaleTrack
+}
+function syncActiveScaleDefinition(): void {
+  if (!editingScaleId || !activeScaleTrack) return
+  const definition = editingScaleDefinition()
+  if (!definition) return
+  const tonicNote = activeScaleTrack.notes.find(note => !note.parentId)
+  if (!tonicNote) return
+  const defaultHz = tuningTonicFrequency(project)
+  definition.tonicHz = Math.abs(tonicNote.frequency - defaultHz) > 1e-4 ? tonicNote.frequency : undefined
+  const rawNodes: ScaleDegreeNode[] = activeScaleTrack.notes
+    .filter(note => !note.ghost && (note.id === tonicNote.id || (note.parentId && note.ratio)))
+    .map(note => note.id === tonicNote.id
+      ? { id: note.id }
+      : { id: note.id, parentId: note.parentId, ratio: { ...note.ratio! } })
+  const previousNodes = JSON.stringify(definition.nodes)
+  const cleaned = createScaleDefinition({ ...definition, nodes: rawNodes })
+  definition.nodes = cleaned.nodes
+  if (JSON.stringify(definition.nodes) !== previousNodes) {
+    delete definition.presetId
+    syncScaleEditHeader()
+  }
+  rebuildActiveScaleTrack()
+}
+function activeTrack(): Track {
+  if (editingScaleId) return activeScaleTrack ?? rebuildActiveScaleTrack() ?? realActiveTrack()
+  return realActiveTrack()
 }
 function projectWithEffectiveFrequencies(): JiProject {
-  if (!edoHarmonizationActive(project)) return project
+  if (!tuningHarmonizationActive(project)) return project
   return {
     ...project,
     tracks: project.tracks.map(track => {
       if ((track.type ?? 'instrument') !== 'instrument') return track
-      const cache = new Map<string, number>()
-      return { ...track, notes: track.notes.map(note => ({ ...note, frequency: effectiveNoteFrequency(note, track, cache) })) }
+      const frequencyOf = createEffectiveNoteFrequency(track, project)
+      return { ...track, notes: track.notes.map(note => ({ ...note, frequency: frequencyOf(note) })) }
     })
   }
 }
 function auditionNote(track: Track, note: JiNote): Promise<void> {
-  return audio.audition(track, { ...note, frequency: effectiveNoteFrequency(note, track) })
+  const audioTrack = track.id === '__scale_edit__' ? realActiveTrack() : track
+  const frequencyOf = track.id === '__scale_edit__' ? (item: JiNote) => item.frequency : createEffectiveNoteFrequency(track, project)
+  return audio.audition(audioTrack, { ...note, frequency: frequencyOf(note) })
 }
 function pianoDisplayTrack(): Track {
   const track = activeTrack()
   if (!globalPianoMode) return track
-  const instrumentTracks = project.tracks.filter(item => (item.type ?? 'instrument') === 'instrument')
-  return {
+  globalDisplayTrack ??= {
     ...track, id: '__global-piano__', type: 'instrument', name: '全局钢琴窗', color: '#ffffff', audioClips: [],
-    notes: instrumentTracks.flatMap(owner => owner.notes.map(note => ({ ...note, color: note.color || owner.color }))),
-    annotations: project.tracks.flatMap(owner => owner.annotations)
+    notes: project.tracks.flatMap(owner => (owner.type ?? 'instrument') === 'instrument'
+      ? owner.notes.map(note => ({ ...note, color: note.color || owner.color })) : []),
+    annotations: []
   }
+  globalDisplayTrack.annotations = project.tracks.flatMap(owner => owner.annotations)
+  return globalDisplayTrack
+}
+function viewportIndex(track: Track): NoteViewportIndex {
+  let cached = viewportIndexes.get(track)
+  if (cached?.notes !== track.notes || cached.count !== track.notes.length) {
+    cached = { notes: track.notes, count: track.notes.length, index: new NoteViewportIndex(track.notes) }
+    viewportIndexes.set(track, cached)
+  }
+  return cached.index
+}
+function visibleNotes(track: Track, left: number, right: number): JiNote[] {
+  return viewportIndex(track).notesInView(left, right, movingNotes?.track === track ? movingNotes.notes : undefined)
+}
+function pianoFrameRender(): void {
+  if (pianoRenderFrame !== undefined) return
+  pianoRenderFrame = requestAnimationFrame(() => { pianoRenderFrame = undefined; renderPiano() })
 }
 function findNote(id: string | null): { note: JiNote; track: Track } | null {
   if (!id) return null
+  if (editingScaleId && activeScaleTrack) {
+    const note = activeScaleTrack.notes.find(item => item.id === id)
+    if (note) return { note, track: activeScaleTrack }
+  }
   for (const track of project.tracks) { const note = track.notes.find(item => item.id === id); if (note) return { note, track } }
   return null
 }
@@ -381,10 +314,8 @@ function findAnnotation(id: string | null): { annotation: JiAnnotation; track: T
 }
 function hzToY(hz: number): number { return (Math.log2(20000) - Math.log2(hz)) * 100 }
 function yToHz(y: number): number { return 20000 / 2 ** (y / 100) }
-function noteName(note: JiNote, track: Track, cache?: Map<string, string>, pitches?: ReturnType<typeof tuningPitches>, notes = new Map(track.notes.map(item => [item.id, item]))): string {
-  const cached = cache?.get(note.id); if (cached) return cached
-  const name = tuningNoteName(note, notes, project, effectiveNoteFrequency(note, track), pitches)
-  cache?.set(note.id, name); return name
+function noteName(note: JiNote, track: Track, frequency?: number, pitches?: ReturnType<typeof tuningPitches>, notes = viewportIndex(track).relationships.byId): string {
+  return tuningNoteName(note, notes, project, frequency ?? createEffectiveNoteFrequency(track, project, notes)(note), pitches)
 }
 function renderEdoPosition(selector: string, note: JiNote, frequency: number): void {
   const element = $(selector)
@@ -396,29 +327,60 @@ function renderEdoPosition(selector: string, note: JiNote, frequency: number): v
 }
 function ratioText(note: JiNote): string { return note.ratio ? `${note.ratio.direction === 'down' ? '↓' : ''}${note.ratio.numerator}/${note.ratio.denominator}` : '' }
 function snap(value: number): number { return project.snap ? Math.round(value / project.snap) * project.snap : value }
-function snapFrequency(value: number): number {
-  return nearestTunedFrequency(value, project)
+function snapFrequency(value: number, beat = 0): number {
+  return snapFrequencyAtBeat(value, beat, project)
 }
 function selectOnly(id: string | null): void {
   selectedNoteId = id
   selectedNoteIds = id ? new Set([id]) : new Set()
+  selectedScaleIds = new Set()
+  aiDrawer?.refreshContext()
 }
-function effectiveTool(): 'pen' | 'select' | 'text' {
+function selectScaleOnly(id: string | null): void {
+  selectedNoteId = null
+  selectedNoteIds = new Set()
+  selectedScaleIds = id ? new Set([id]) : new Set()
+  aiDrawer?.refreshContext()
+}
+function cloneScaleDefinition(definition: ScaleDefinition): ScaleDefinition {
+  return {
+    ...definition,
+    nodes: definition.nodes.map(node => ({ ...node, ratio: node.ratio ? { ...node.ratio } : undefined }))
+  }
+}
+function effectiveTool(): 'pen' | 'define' | 'select' | 'text' {
+  if (editingScaleId) return 'pen'
   if (globalPianoMode) return 'text'
-  if (activeTrack().type === 'drum' && activeTool === 'text') return controlHeld ? 'select' : 'pen'
+  if (activeTrack().type === 'drum' && (activeTool === 'text' || activeTool === 'define')) return controlHeld ? 'select' : 'pen'
   return controlHeld ? 'select' : activeTool
 }
 function updateToolUi(clearSelectionOnExit = false): void {
   const tool = effectiveTool()
+  $('#piano-view').classList.toggle('ctrl-held', controlHeld)
   if (clearSelectionOnExit && pianoCanvas.dataset.tool === 'select' && tool !== 'select') {
     selectOnly(null); selectionBox = null; renderPiano()
   }
   $('#tool-pen').classList.toggle('active', tool === 'pen')
+  $('#tool-define').classList.toggle('active', tool === 'define')
   $('#tool-select').classList.toggle('active', tool === 'select')
   $('#tool-text').classList.toggle('active', tool === 'text')
   pianoCanvas.dataset.tool = tool
 }
-function serialize(): string { return JSON.stringify(project, null, 2) }
+function setControlHeld(held: boolean): void {
+  if (controlHeld === held) return
+  controlHeld = held
+  updateToolUi()
+}
+function setShowNoteNames(show: boolean): void {
+  showNoteNames = show
+  $('#piano-view').classList.toggle('show-note-names', showNoteNames)
+  const button = $('#piano-note-names')
+  button.classList.toggle('active', showNoteNames)
+  button.setAttribute('aria-pressed', String(showNoteNames))
+  button.title = showNoteNames ? '音名显示：开启（点击关闭）' : '音名显示：关闭（点击开启，按住 Ctrl 临时显示）'
+  $<HTMLInputElement>('#settings-note-names').checked = showNoteNames
+}
+function serialize(): string { return serializeProject(project) }
 
 function download(bytes: Uint8Array, fileName: string, type: string): void {
   const copy = new Uint8Array(bytes.byteLength); copy.set(bytes)
@@ -428,9 +390,22 @@ function downloadBlob(blob: Blob, fileName: string): void {
   const url = URL.createObjectURL(blob), link = document.createElement('a')
   link.href = url; link.download = fileName; link.click(); setTimeout(() => URL.revokeObjectURL(url), 60_000)
 }
+function projectForScoreExport(): JiProject {
+  const tuned = projectWithEffectiveFrequencies()
+  return {
+    ...tuned,
+    tracks: tuned.tracks.map(track => {
+      const instrument = track.instrument
+      const program = audio.getPrograms(track.id)[instrument.programIndex]
+      if (!program) return track
+      return { ...track, instrument: { ...instrument, midiProgram: instrument.midiProgram ?? program.program, midiBank: instrument.midiBank ?? program.bank } }
+    })
+  }
+}
+
 async function exportMidiFile(): Promise<void> {
   try {
-    const name = project.name || '未命名工程', bytes = exportMidi(projectWithEffectiveFrequencies())
+    const name = project.name || '未命名工程', bytes = exportMidi(projectForScoreExport())
     if (window.desktop) { const result = await window.desktop.saveMidi({ name, bytes }); if (!result) return }
     else download(bytes, `${name}.mid`, 'audio/midi')
     toast('MIDI 已导出')
@@ -534,93 +509,90 @@ async function saveExportLog(text = lastExportLog()): Promise<void> {
   } catch (error) { toast(`日志保存失败：${error instanceof Error ? error.message : String(error)}`, true) }
 }
 
-function checkpoint(): void {
-  const now = JSON.stringify(project)
-  if (history.at(-1) !== now) history.push(now)
-  if (history.length > 100) history.shift()
-  future.length = 0
-}
+function checkpoint(): void { freshDefaultProjects.delete(project); store.checkpoint() }
 function commit(message?: string): void {
-  dirty = true; localStorage.setItem('ji-daw-autosave-v2', JSON.stringify(project)); document.title = `● ${project.name} — 纯律和音图 DAW`
+  if (editingScaleId) { syncActiveScaleDefinition(); renderPiano() }
+  store.commit()
+  audio.invalidateSchedule()
+  showEditedState(message)
+}
+function showEditedState(message?: string): void {
+  document.title = `● ${project.name} — 纯律和音图 DAW`
   if (message) toast(message)
 }
-function undo(): void {
-  const previous = history.pop(); if (!previous) return toast('没有可撤销的操作')
-  future.push(JSON.stringify(project)); project = sanitizeProject(JSON.parse(previous)); selectOnly(null)
+function restoreHistory(direction: 'undo' | 'redo'): void {
+  cancelPointerGesture?.()
+  const undoing = direction === 'undo'
+  if (!store[direction]()) return toast(undoing ? '没有可撤销的操作' : '没有可重做的操作')
+  const previous = project
+  project = store.project
+  const previousTracks = new Map(previous.tracks.map(track => [track.id, track.instrument]))
+  for (const track of project.tracks) {
+    const source = track.instrument, old = previousTracks.get(track.id)
+    if (source.kind === 'sf2' && (old?.kind !== 'sf2' || source.path !== old.path || source.bundledId !== old.bundledId || source.name !== old.name)) source.missing = true
+  }
+  selectOnly(null)
   if (!project.tracks.some(track => track.id === activeTrackId)) activeTrackId = project.tracks[0].id
-  audio.stop(); renderAll(); void restoreAudioClips(); void restoreFonts(); commit('已撤销')
+  if (editingScaleId) {
+    if (editingScaleDefinition()) { rebuildActiveScaleTrack(); syncScaleEditHeader() }
+    else { editingScaleId = null; activeScaleTrack = null; savedPianoView = null }
+  }
+  audio.stop(); importingAudioTracks.clear(); audio.retainAudioClips(project.tracks); renderAll(); void restoreAudioClips(); void restoreFonts(); showEditedState(undoing ? '已撤销' : '已重做')
 }
-function redo(): void {
-  const next = future.pop(); if (!next) return toast('没有可重做的操作')
-  history.push(JSON.stringify(project)); project = sanitizeProject(JSON.parse(next)); selectOnly(null)
-  if (!project.tracks.some(track => track.id === activeTrackId)) activeTrackId = project.tracks[0].id
-  audio.stop(); renderAll(); void restoreAudioClips(); void restoreFonts(); commit('已重做')
-}
+function undo(): void { restoreHistory('undo') }
+function redo(): void { restoreHistory('redo') }
 
 function renderAll(): void {
-  renderOverview(); renderPiano(); renderSettings(); renderGlobalSettings(); renderMixer(); audio.syncTracks(project.tracks)
-  $('#project-name').value = project.name; $('#bpm-input').value = String(project.bpm); $('#signature-select').value = project.signature; $('#snap-select').value = String(project.snap)
+  globalDisplayTrack = undefined
+  renderOverview(); renderPiano(); renderSettings(); renderGlobalSettings(); renderMixer(); aiDrawer?.refreshContext(); audio.syncTracks(project.tracks, project.bpm, masterSettings(project))
+  $('#project-name').value = project.name; $('#bpm-input').value = String(project.bpm); $('#signature-select').value = project.signature
   document.querySelectorAll('.toggle').forEach(button => button.classList.toggle('active', project.loop))
   updatePosition(currentBeat)
 }
 
-function mixerValue(key: string, value: number): string {
-  if (key === 'volume' || key.startsWith('drum:')) return levelText(value)
-  if (key === 'pan') return value === 0 ? '居中' : `${value < 0 ? '左' : '右'} ${Math.round(Math.abs(value) * 100)}%`
-  if (key === 'mix') return `${Math.round(value * 100)}%`
-  if (key === 'decay') return `${value.toFixed(1)} s`
-  return `${value > 0 ? '+' : ''}${value.toFixed(1)} dB`
-}
-function renderMixer(): void {
-  const dialog = $('#mixer-dialog') as HTMLDialogElement
-  if (!dialog.open) return
-  dialog.style.width = `min(${Math.max(390, Math.min(1200, project.tracks.length * 250 + 40))}px,calc(100vw - 40px))`
-  $('#mixer-channels').style.justifyContent = project.tracks.length === 1 ? 'center' : 'flex-start'
-  const control = (key: string, label: string, value: number, min: number, max: number, step: number) => `<label class="mixer-control"><span>${escapeHtml(label)}</span><output>${mixerValue(key, value)}</output><input type="range" data-mix="${key}" aria-label="${escapeHtml(label)}" min="${min}" max="${max}" step="${step}" value="${value}" /></label>`
-  $('#mixer-channels').innerHTML = project.tracks.map((track, index) => {
-    const eq = eqSettings(track), reverb = reverbSettings(track)
-    return `<section class="mixer-channel" data-track-id="${track.id}" style="--track-color:${track.color}"><header><small>${String(index + 1).padStart(2, '0')}</small><strong>${escapeHtml(track.name)}</strong></header><small class="mixer-source">${escapeHtml(track.instrument.name)}</small><div class="mixer-switches"><button data-mix-action="muted" class="${track.muted ? 'active' : ''}">静音 M</button><button data-mix-action="solo" class="${track.solo ? 'active' : ''}">独奏 S</button><button data-mix-action="reset">复位</button></div>${control('volume', '轨道音量', track.volume, 0, 1.25, .01)}${control('pan', '声像', track.pan, -1, 1, .01)}<h4>均衡器 EQ</h4>${control('low', '低频 · 160 Hz', eq.low, -18, 18, .5)}${control('mid', '中频 · 1 kHz', eq.mid, -18, 18, .5)}${control('high', '高频 · 6 kHz', eq.high, -18, 18, .5)}<h4>房间混响</h4>${control('mix', '混响量', reverb.mix, 0, .6, .01)}${control('decay', '衰减时间', reverb.decay, .2, 4, .1)}${track.type === 'drum' ? `<details><summary>单鼓音量</summary>${audio.getDrumVoices(track).map(voice => control(`drum:${voice.id}`, voice.name, drumLevel(track, voice.id), 0, 2, .01)).join('')}</details>` : ''}</section>`
-  }).join('')
-}
+let mixerSelectedTrackId = ''
+const studioMixer = new StudioMixerController({
+  getProject: () => project,
+  getSelectedTrackId: () => mixerSelectedTrackId || activeTrackId,
+  setSelectedTrackId: id => { mixerSelectedTrackId = id },
+  drumVoices,
+  audio,
+  checkpoint,
+  commit,
+  onTracksChanged: () => { renderOverview(); renderPiano() }
+})
+function renderMixer(): void { studioMixer.render() }
 function openMixer(): void {
   closePopups(false)
-  const dialog = $('#mixer-dialog') as HTMLDialogElement
-  if (!dialog.open) dialog.showModal()
-  renderMixer()
+  mixerSelectedTrackId = activeTrackId
+  studioMixer.open()
 }
 $('#open-mixer').addEventListener('click', openMixer)
 $('#piano-mixer').addEventListener('click', openMixer)
-$('#close-mixer').addEventListener('click', () => ($('#mixer-dialog') as HTMLDialogElement).close())
-$('#mixer-channels').addEventListener('pointerdown', event => { if ((event.target as HTMLElement).matches('input')) checkpoint() })
-$('#mixer-channels').addEventListener('keydown', event => { if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End', 'PageUp', 'PageDown'].includes(event.key)) checkpoint() })
-$('#mixer-channels').addEventListener('input', event => {
-  const input = event.target as HTMLInputElement, key = input.dataset.mix
-  const track = project.tracks.find(item => item.id === input.closest<HTMLElement>('[data-track-id]')?.dataset.trackId)
-  if (!track || !key) return
-  const value = Number(input.value)
-  if (key === 'volume' || key === 'pan') track[key] = value
-  else if (key === 'mix' || key === 'decay') track.reverb = { ...reverbSettings(track), [key]: value }
-  else if (key.startsWith('drum:')) track.drumVolumes = { ...track.drumVolumes, [key.slice(5)]: value }
-  else track.eq = { ...eqSettings(track), [key]: value }
-  input.closest('label')!.querySelector('output')!.textContent = mixerValue(key, value)
-  audio.syncTracks(project.tracks); commit()
-})
-$('#mixer-channels').addEventListener('change', () => { renderOverview(); renderPiano() })
-$('#mixer-channels').addEventListener('click', event => {
-  const button = (event.target as HTMLElement).closest<HTMLElement>('[data-mix-action]')
-  const track = project.tracks.find(item => item.id === button?.closest<HTMLElement>('[data-track-id]')?.dataset.trackId)
-  if (!button || !track) return
-  checkpoint()
-  const key = button.dataset.mixAction
-  if (key === 'muted' || key === 'solo') track[key] = !track[key]
-  else { track.volume = .8; track.pan = 0; track.eq = { low: 0, mid: 0, high: 0 }; track.reverb = { mix: 0, decay: 1.6 }; track.drumVolumes = {} }
-  renderAll(); commit()
+$('#close-mixer').addEventListener('click', () => studioMixer.close())
+
+const aiDrawer = new AiDrawerController({
+  getProject: () => project,
+  getActiveTrackId: () => activeTrackId,
+  getSelectedNoteIds: () => [...selectedNoteIds],
+  setSelectedNoteIds: ids => {
+    selectedNoteIds = new Set(ids)
+    selectedNoteId = ids[0] ?? null
+  },
+  checkpoint,
+  commit,
+  refreshAll: () => {
+    for (const track of project.tracks) viewportIndexes.delete(track)
+    globalDisplayTrack = undefined
+    renderAll()
+  },
+  toast
 })
 $('#drum-note-voice').innerHTML = DRUM_VOICES.map(voice => `<option value="${voice.id}">${voice.name}</option>`).join('')
 $('#drum-note-voice').addEventListener('change', () => {
   const found = findNote(selectedNoteId); if (!found || found.track.type !== 'drum') return
-  const voice = audio.getDrumVoices(found.track).find(item => item.id === $('#drum-note-voice').value); if (!voice) return
-  checkpoint(); found.note.drumId = voice.id; found.note.frequency = 440 * 2 ** ((voice.midi - 69) / 12)
+  const voice = drumVoices(found.track).find(item => item.id === $('#drum-note-voice').value); if (!voice) return
+  checkpoint(); found.note.drumId = voice.id; drumVoiceCache.delete(found.track)
   $('#root-note-name').textContent = voice.name; renderPiano(); commit(); void auditionNote(found.track, found.note)
 })
 pianoCanvas.addEventListener('pointerdown', event => { if ((event.target as HTMLElement).matches('[data-drum-volume]')) checkpoint() })
@@ -630,7 +602,7 @@ pianoCanvas.addEventListener('input', event => {
   if (!id) return
   const track = activeTrack(); track.drumVolumes = { ...track.drumVolumes, [id]: Number(input.value) }
   input.title = `${drumVoice(id).name} ${levelText(Number(input.value))}`
-  audio.syncTracks(project.tracks); commit()
+  audio.syncTracks(project.tracks, project.bpm, masterSettings(project)); commit()
 })
 
 function instrumentOptions(track: Track): string {
@@ -639,9 +611,18 @@ function instrumentOptions(track: Track): string {
   if (track.type === 'drum') DRUM_KITS.forEach(kit => options.push(`<option value="${kit.id}" ${track.instrument.kind === 'synth' && track.instrument.synthId === kit.id ? 'selected' : ''}>${escapeHtml(kit.name)}</option>`))
   else {
     options.push(...BUILTIN_INSTRUMENTS.map(item => `<option value="${item.id}" ${value === item.id ? 'selected' : ''}>${escapeHtml(item.name)}</option>`))
-    options.push('<optgroup label="经典合成器">')
-    SYNTH_INSTRUMENTS.forEach(item => options.push(`<option value="synth:${item.id}" title="${escapeHtml(item.description)}" ${value === `synth:${item.id}` ? 'selected' : ''}>${escapeHtml(item.name)}</option>`))
-    options.push('</optgroup>')
+    const synthGroups: ReadonlyArray<[string, 'xen-solo' | 'xen-pad' | 'classic']> = [
+      ['Xenharmonic 独奏', 'xen-solo'],
+      ['Xenharmonic Pad', 'xen-pad'],
+      ['经典合成器', 'classic']
+    ]
+    for (const [label, category] of synthGroups) {
+      options.push(`<optgroup label="${label}">`)
+      SYNTH_INSTRUMENTS.filter(item => item.category === category).forEach(item =>
+        options.push(`<option value="synth:${item.id}" title="${escapeHtml(item.description)}" ${value === `synth:${item.id}` ? 'selected' : ''}>${escapeHtml(item.name)}</option>`)
+      )
+      options.push('</optgroup>')
+    }
   }
   for (const [id, font] of Object.entries(BUNDLED_SOUNDFONTS)) options.push(`<option value="bundled:${id}">预制 · ${font.fileName}</option>`)
   if (track.instrument.kind === 'sf2') {
@@ -653,19 +634,33 @@ function instrumentOptions(track: Track): string {
   return options.join('')
 }
 
+const OVERVIEW_BEAT_WIDTH = 44
+
+function renderOverviewRuler(): void {
+  const barWidth = beatsPerBar() * OVERVIEW_BEAT_WIDTH
+  const { scrollLeft, clientWidth } = overviewScroll
+  const first = Math.max(0, Math.floor((scrollLeft - clientWidth) / barWidth))
+  const end = Math.min(project.bars, Math.ceil((scrollLeft + 2 * clientWidth) / barWidth) + 1)
+  const labels: string[] = []
+  for (let bar = first; bar < end; bar++) {
+    labels.push('<span class="bar-label" style="left:' + bar * barWidth + 'px">' + String(bar + 1).padStart(2, '0') + '</span>')
+  }
+  overviewRuler.innerHTML = labels.join('')
+}
+
 function renderOverview(): void {
-  const beatWidth = 44
+  const beatWidth = OVERVIEW_BEAT_WIDTH
   const width = Math.max(overviewScroll.clientWidth, totalBeats() * beatWidth)
   overviewContent.style.width = `${width}px`; overviewContent.style.setProperty('--beat-px', `${beatWidth}px`)
   $('#track-count').textContent = String(project.tracks.length)
-  overviewRuler.innerHTML = Array.from({ length: project.bars }, (_, bar) => `<span class="bar-label" style="left:${bar * beatsPerBar() * beatWidth}px">${String(bar + 1).padStart(2, '0')}</span>`).join('')
+  renderOverviewRuler()
   trackRows.innerHTML = project.tracks.map((track, index) => {
     const isAudio = track.type === 'audio'
     const isDrum = track.type === 'drum'
     const sourceControl = isAudio
       ? `<span class="audio-track-source" title="${escapeHtml(track.audioClips[0]?.path || track.audioClips[0]?.name || '音频轨')}">${track.audioClips.some(clip => clip.missing) ? '⚠ ' : ''}${escapeHtml(track.audioClips[0]?.name || '音频轨')}</span>`
       : `<select class="track-instrument" data-action="instrument" title="选择或导入轨道音源">${instrumentOptions(track)}</select>`
-    return `<div class="track-row ${track.id === activeTrackId ? 'active' : ''}" data-track-id="${track.id}" style="--track-color:${track.color};--track-height:${track.height}px">
+    return `<div class="track-row ${track.id === activeTrackId ? 'active' : ''}" data-track-id="${escapeHtml(track.id)}" style="--track-color:${escapeHtml(track.color)};--track-height:${track.height}px">
     <span class="track-color"></span><div class="track-row-body">
       <div class="track-row-main"><span class="track-index">${String(index + 1).padStart(2, '0')}</span>${isAudio ? '<span class="track-kind">AUDIO</span>' : isDrum ? '<span class="track-kind">DRUM</span>' : ''}<input class="track-name-input" data-action="name" value="${escapeHtml(track.name)}">${isAudio ? '' : '<button class="track-export" data-action="export" title="导出轨道码">↗</button>'}<button class="track-export" data-action="mixer" title="混音台">≋</button><button class="remove-track" data-action="remove" title="删除轨道">×</button></div>
       <div class="track-row-controls"><button class="mute-small ${track.muted ? 'active' : ''}" data-action="mute">M</button><button class="solo-small ${track.solo ? 'active' : ''}" data-action="solo">S</button><input class="track-volume" data-action="volume" title="轨道输出增益" aria-label="轨道音量" type="range" min="0" max="1.25" step=".01" value="${track.volume}">${sourceControl}</div>
@@ -675,23 +670,28 @@ function renderOverview(): void {
     if (track.type === 'audio') {
       const clips = track.audioClips.map(clip => {
         const durationBeats = Math.max(.05, Math.max(0, clip.sourceDuration - (clip.offsetSeconds || 0)) * project.bpm / 60)
-        return `<div class="overview-audio-clip ${clip.missing ? 'missing' : ''}" data-audio-clip-id="${clip.id}" style="left:${clip.beat * beatWidth}px;width:${Math.max(10, durationBeats * beatWidth)}px;--note-color:${track.color}" title="${escapeHtml(clip.name)}"><span>${escapeHtml(clip.name)}</span></div>`
+        return `<div class="overview-audio-clip ${clip.missing ? 'missing' : ''}" data-audio-clip-id="${escapeHtml(clip.id)}" style="left:${clip.beat * beatWidth}px;width:${Math.max(10, durationBeats * beatWidth)}px;--note-color:${escapeHtml(track.color)}" title="${escapeHtml(clip.name)}"><span>${escapeHtml(clip.name)}</span></div>`
       }).join('')
-      return `<div class="overview-lane audio-lane" data-track-id="${track.id}" style="width:${width}px;--track-height:${track.height}px">${clips}</div>`
+      return `<div class="overview-lane audio-lane" data-track-id="${escapeHtml(track.id)}" style="width:${width}px;--track-height:${track.height}px">${clips}</div>`
     }
     const isDrum = track.type === 'drum'
-    const drumRows = isDrum ? audio.getDrumVoices(track) : []
-    const frequencyCache = new Map<string, number>()
-    const pitches = track.notes.map(note => Math.log2(effectiveNoteFrequency(note, track, frequencyCache)))
-    const low = Math.min(...pitches), high = Math.max(...pitches)
+    const drumRows = isDrum ? drumVoices(track) : []
+    const frequencyOf = createEffectiveNoteFrequency(track, project)
+    let low = Infinity, high = -Infinity
+    for (const note of track.notes) {
+      const pitch = Math.log2(frequencyOf(note))
+      low = Math.min(low, pitch); high = Math.max(high, pitch)
+    }
+    const drumRowsById = new Map(drumRows.map((voice, index) => [voice.id, index]))
     const notes = track.notes.map(note => {
-      const drumIndex = drumRows.findIndex(voice => voice.id === note.drumId)
-      const frequency = effectiveNoteFrequency(note, track, frequencyCache)
+      const drum = isDrum ? drumVoiceForNote(track, note) : undefined
+      const drumIndex = drum ? drumRowsById.get(drum.id) ?? 0 : 0
+      const frequency = frequencyOf(note)
       const relative = isDrum ? 1 - Math.max(0, drumIndex) / Math.max(1, drumRows.length - 1) : Number.isFinite(low) && high > low ? (Math.log2(frequency) - low) / (high - low) : .5
       const top = track.height - 18 - relative * Math.max(20, track.height - 36)
-      return `<div class="overview-note ${isDrum ? 'drum-hit' : ''} ${note.ghost ? 'ghost' : ''} ${selectedNoteIds.has(note.id) ? 'selected' : ''}" data-note-id="${note.id}" style="left:${note.beat * beatWidth}px;top:${top}px;width:${Math.max(8, note.duration * beatWidth)}px;--note-color:${isDrum ? drumVoice(note.drumId).color : note.color || track.color}"></div>`
+      return `<div class="overview-note ${isDrum ? 'drum-hit' : ''} ${note.ghost ? 'ghost' : ''} ${selectedNoteIds.has(note.id) ? 'selected' : ''}" data-note-id="${escapeHtml(note.id)}" style="left:${note.beat * beatWidth}px;top:${top}px;width:${Math.max(8, note.duration * beatWidth)}px;--note-color:${escapeHtml(drum?.color || note.color || track.color)}"></div>`
     }).join('')
-    return `<div class="overview-lane" data-track-id="${track.id}" style="width:${width}px;--track-height:${track.height}px">${notes}</div>`
+    return `<div class="overview-lane" data-track-id="${escapeHtml(track.id)}" style="width:${width}px;--track-height:${track.height}px">${notes}</div>`
   }).join('')
 }
 
@@ -700,11 +700,15 @@ function screenY(hz: number): number { return view.offsetY + hzToY(hz) * view.sc
 function worldBeat(clientX: number): number { const rect = pianoCanvas.getBoundingClientRect(); return (clientX - rect.left - view.offsetX) / (48 * view.scale) }
 function worldPitchY(clientY: number): number { const rect = pianoCanvas.getBoundingClientRect(); return (clientY - rect.top - view.offsetY) / view.scale }
 function renderPianoRuler(): void {
-  const parts: string[] = [], barLength = beatsPerBar(), margin = innerWidth
-  for (let beat = 0; beat <= totalBeats(); beat++) {
-    const x = screenX(beat); if (x >= -margin && x <= innerWidth + margin) parts.push(`<span class="ruler-beat" style="left:${x}px"></span>`)
+  const { beatLength, barLength } = meter(project.signature)
+  const parts: string[] = [], margin = innerWidth
+  const left = (-margin - view.offsetX) / (48 * view.scale), right = (innerWidth + margin - view.offsetX) / (48 * view.scale)
+  const pulseStride = Math.max(1, Math.ceil(4 / (beatLength * 48 * view.scale)))
+  const pulseStep = pulseStride * beatLength
+  for (let index = Math.max(0, Math.ceil(left / pulseStep)); index <= Math.floor(Math.min(totalBeats(), right) / pulseStep); index++) {
+    const x = screenX(index * pulseStep); if (x >= -margin && x <= innerWidth + margin) parts.push(`<span class="ruler-beat" style="left:${x}px"></span>`)
   }
-  for (let bar = 0; bar <= project.bars; bar++) {
+  for (let bar = Math.max(0, Math.ceil(left / barLength)); bar <= Math.min(project.bars, Math.floor(right / barLength)); bar++) {
     const x = screenX(bar * barLength); if (x < -margin || x > innerWidth + margin) continue
     parts.push(`<span class="ruler-bar" style="left:${x}px"><b>${bar + 1}</b></span>`)
   }
@@ -713,31 +717,49 @@ function renderPianoRuler(): void {
   $('#piano-ruler-playhead').style.left = `${screenX(currentBeat)}px`
 }
 
+const drumVoiceCache = new WeakMap<Track, {
+  index: NoteViewportIndex
+  program: number
+  programs?: ReturnType<AudioEngine['getPrograms']>
+  voices: ReturnType<AudioEngine['getDrumVoices']>
+}>()
+function drumVoices(track: Track): ReturnType<AudioEngine['getDrumVoices']> {
+  if (track.instrument.kind !== 'sf2') return DRUM_VOICES
+  const index = viewportIndex(track), program = track.instrument.programIndex
+  const programs = audio.hasFont(track.id) ? audio.getPrograms(track.id) : undefined
+  const cached = drumVoiceCache.get(track)
+  if (cached?.index === index && cached.programs === programs && cached.program === program) return cached.voices
+  const voices = audio.getDrumVoices(track)
+  drumVoiceCache.set(track, { index, programs, program, voices })
+  return voices
+}
+
 const DRUM_ROW_HEIGHT = 48
 const DRUM_PAD_WIDTH = 240
-function drumRowY(id: unknown, voices = audio.getDrumVoices(activeTrack())): number {
+function drumRowY(id: unknown, voices = drumVoices(activeTrack())): number {
   const index = Math.max(0, voices.findIndex(voice => voice.id === id))
   return view.offsetY + (index + .5) * DRUM_ROW_HEIGHT * view.scale
 }
 function drumVoiceAt(clientY: number) {
   const rect = pianoCanvas.getBoundingClientRect()
   const index = Math.floor((clientY - rect.top - view.offsetY) / (DRUM_ROW_HEIGHT * view.scale))
-  return audio.getDrumVoices(activeTrack())[index]
+  return drumVoices(activeTrack())[index]
 }
 function renderDrumPiano(track: Track): void {
-  const voices = audio.getDrumVoices(track)
+  const voices = drumVoices(track)
   const rect = pianoCanvas.getBoundingClientRect(), width = rect.width || innerWidth, height = rect.height || innerHeight
   renderedOffsetX = view.offsetX
   const parts: string[] = [], gridParts: string[] = [], renderMargin = width
   const leftBeat = ((-renderMargin - view.offsetX) / view.scale) / 48 - 1
   const rightBeat = ((width + renderMargin - view.offsetX) / view.scale) / 48 + 1
-  const gridStep = project.snap || beatsPerBar(), firstGrid = Math.floor(leftBeat / gridStep) * gridStep
+  const { beatLength, barLength } = meter(project.signature)
+  const gridStep = project.snap || barLength, firstGrid = Math.floor(leftBeat / gridStep) * gridStep
   for (let index = 0, beat = firstGrid; beat <= rightBeat && index < 4096; index++, beat = firstGrid + index * gridStep) {
-    const x = screenX(beat), wholeBeat = Math.abs(beat - Math.round(beat)) < .0001
+    const x = screenX(beat), wholeBeat = Math.abs(beat / beatLength - Math.round(beat / beatLength)) < .0001
     gridParts.push(`<line class="grid-line snap-grid ${wholeBeat ? 'beat' : 'subdivision'}" x1="${x}" y1="0" x2="${x}" y2="${height}"/>`)
   }
-  for (let bar = 0; bar <= project.bars; bar++) {
-    const x = screenX(bar * beatsPerBar()); if (x >= -renderMargin && x <= width + renderMargin) gridParts.push(`<line class="grid-line bar" x1="${x}" y1="0" x2="${x}" y2="${height}"/>`)
+  for (let bar = Math.max(0, Math.ceil(leftBeat / barLength)); bar <= Math.min(project.bars, Math.floor(rightBeat / barLength)); bar++) {
+    const x = screenX(bar * barLength); if (x >= -renderMargin && x <= width + renderMargin) gridParts.push(`<line class="grid-line bar" x1="${x}" y1="0" x2="${x}" y2="${height}"/>`)
   }
   voices.forEach((voice, index) => {
     const rowHeight = DRUM_ROW_HEIGHT * view.scale, top = view.offsetY + index * rowHeight
@@ -745,10 +767,11 @@ function renderDrumPiano(track: Track): void {
     parts.push(`<rect class="drum-row ${index % 2 ? 'alternate' : ''}" x="0" y="${top}" width="${width}" height="${rowHeight}"/><line class="drum-row-line" x1="0" y1="${top + rowHeight}" x2="${width}" y2="${top + rowHeight}"/>`)
   })
   parts.push(...gridParts)
-  for (const note of track.notes) {
-    const voice = voices.find(item => item.id === note.drumId) || drumVoice(note.drumId), x1 = screenX(note.beat), x2 = Math.max(x1 + 11, screenX(note.beat + note.duration)), y = drumRowY(voice.id, voices)
+  const pixelsPerBeat = 48 * view.scale
+  for (const note of visibleNotes(track, (-51 - view.offsetX) / pixelsPerBeat, (width + 40 - view.offsetX) / pixelsPerBeat)) {
+    const key = drumVoiceForNote(track, note), voice = voices.find(item => item.id === key.id) ?? key, x1 = screenX(note.beat), x2 = Math.max(x1 + 11, screenX(note.beat + note.duration)), y = drumRowY(voice.id, voices)
     if (x2 < -40 || x1 > width + 40 || y < -40 || y > height + 40) continue
-    parts.push(`<g data-note-id="${note.id}" data-drum-id="${voice.id}" style="--note-color:${note.color || voice.color};opacity:${clamp(.28, note.velocity, 1)}"><line class="pitch-line drum-pitch-line ${note.muted ? 'muted' : ''} ${selectedNoteIds.has(note.id) ? 'selected' : ''}" x1="${x1}" y1="${y}" x2="${x2}" y2="${y}"/><line class="note-hit drum-note-hit" x1="${x1}" y1="${y}" x2="${x2}" y2="${y}"/></g>`)
+    parts.push(`<g data-note-id="${escapeHtml(note.id)}" data-drum-id="${escapeHtml(voice.id)}" style="--note-color:${escapeHtml(note.color || voice.color)};opacity:${clamp(.28, note.velocity, 1)}"><line class="pitch-line drum-pitch-line ${note.muted ? 'muted' : ''} ${selectedNoteIds.has(note.id) ? 'selected' : ''}" x1="${x1}" y1="${y}" x2="${x2}" y2="${y}"/><line class="note-hit drum-note-hit" x1="${x1}" y1="${y}" x2="${x2}" y2="${y}"/></g>`)
   }
   if (selectionBox) {
     const x = Math.min(selectionBox.x1, selectionBox.x2), y = Math.min(selectionBox.y1, selectionBox.y2)
@@ -764,53 +787,203 @@ function renderDrumPiano(track: Track): void {
   renderPianoRuler()
 }
 
+function renderIntervalQualityMarker(
+  x: number,
+  y: number,
+  radius: number,
+  ringStroke: number,
+  limit: number,
+  quality: IntervalQualityMarker
+): string {
+  const glyphStroke = clamp(1.35, radius * 0.31, 2.2)
+  const dotRadius = clamp(1.25, radius * 0.34, 2.6)
+  let glyph = ''
+  if (quality === 'major') {
+    glyph = `<circle class="interval-quality-dot" cx="${x}" cy="${y}" r="${dotRadius}"/>`
+  } else if (quality === 'augmented') {
+    glyph = `<path class="interval-quality-glyph" stroke-width="${glyphStroke}" d="M ${x - radius} ${y} H ${x + radius} M ${x} ${y - radius} V ${y + radius}"/>`
+  } else if (quality === 'diminished') {
+    glyph = `<line class="interval-quality-glyph" stroke-width="${glyphStroke}" x1="${x - radius}" y1="${y}" x2="${x + radius}" y2="${y}"/>`
+  }
+  return `<g class="interval-quality-marker" data-quality="${quality}" data-prime-limit="${limit}"><circle class="interval-quality-ring" cx="${x}" cy="${y}" r="${radius}" stroke-width="${ringStroke}"/>${glyph}</g>`
+}
+
+function intervalQualityGeometry(verticalSpan: number, scale: number): { radius: number; ringStroke: number } | null {
+  if (verticalSpan < 9.5) return null
+  const baseRadius = clamp(3.8, 5.8 * scale, 8)
+  const fitRadius = Math.max(3.8, (verticalSpan - 4.5) * 0.46)
+  const radius = Math.min(baseRadius, fitRadius)
+  const ringStroke = clamp(1.6, radius * 0.35, 2.5)
+  return { radius, ringStroke }
+}
+
+function renderScaleDefinitionVisual(
+  definition: ScaleDefinition,
+  barLength: number,
+  beatLength: number,
+  projectTonicHz: number,
+  width: number,
+  height: number,
+  renderMargin: number
+): string {
+  const startBeat = (definition.bar - 1) * barLength
+  const barX = screenX(startBeat)
+  const graphWidth = clamp(24, 0.72 * beatLength * 48 * view.scale, 64)
+  if (barX + graphWidth + 240 < -renderMargin || barX - 24 > width + renderMargin) return ''
+  const tonicHz = definition.tonicHz ?? projectTonicHz
+  const resolved = resolveScaleNodes(definition.nodes, tonicHz)
+  if (!resolved.length) return ''
+  const byId = new Map(resolved.map(node => [node.id, node]))
+  let minY = Infinity, maxY = -Infinity
+  let tonicY = screenY(tonicHz)
+  for (const node of resolved) {
+    const y = screenY(node.frequency)
+    if (y < minY) minY = y
+    if (y > maxY) maxY = y
+    if (node.isTonic) tonicY = y
+  }
+  if (maxY < -140 || minY > height + 140) return ''
+  const inner: string[] = []
+  const hitTop = minY - 26
+  const hitHeight = Math.max(40, maxY - hitTop + 12)
+  const hitWidth = Math.max(graphWidth + 16, 118)
+  inner.push(`<rect class="scale-define-hit" x="${barX - 14}" y="${hitTop}" width="${hitWidth}" height="${hitHeight}" rx="4"/>`)
+  for (const node of resolved) {
+    if (!node.parentId || !node.ratio) continue
+    const parent = byId.get(node.parentId)
+    if (!parent) continue
+    const style = intervalConnectionStyle(node.ratio)
+    const limit = primeLimit(node.ratio)
+    const linkWidth = clamp(4, style.width * 0.68, 7)
+    const { childX, parentX } = intervalConnectionAnchors(barX, graphWidth, { ...style, width: linkWidth })
+    const childY = screenY(node.frequency), parentY = screenY(parent.frequency)
+    if (limit === 7 || limit === 11) {
+      const half = linkWidth / 2
+      inner.push(`<polygon class="scale-define-link-band" points="${childX - half},${childY} ${childX + half},${childY} ${parentX + half},${parentY} ${parentX - half},${parentY}"/>`)
+    } else {
+      const middleX = (childX + parentX) / 2 + style.middleOffset * view.scale * 0.65
+      const middleY = (childY + parentY) / 2
+      const controlX = 2 * middleX - (childX + parentX) / 2
+      inner.push(`<path class="scale-define-link" stroke-width="${linkWidth}" d="M ${childX} ${childY} Q ${controlX} ${middleY}, ${parentX} ${parentY}"/>`)
+    }
+  }
+  for (const node of resolved) {
+    const y = screenY(node.frequency)
+    inner.push(`<line class="scale-define-note ${node.isTonic ? 'tonic' : ''}" x1="${barX}" y1="${y}" x2="${barX + graphWidth}" y2="${y}"/>`)
+  }
+  inner.push(`<polygon class="scale-define-tonic-mark" points="${barX - 4},${tonicY} ${barX - 12},${tonicY - 5} ${barX - 12},${tonicY + 5}"/>`)
+  const nameSpan = definition.name ? `<tspan class="scale-define-name"> ${escapeHtml(definition.name)}</tspan>` : ''
+  inner.push(`<text class="scale-define-label" data-define-id="${escapeHtml(definition.id)}" data-define-bar="${definition.bar}" x="${barX + 2}" y="${minY - 12}">Define:${nameSpan}</text>`)
+  const selectedClass = selectedScaleIds.has(definition.id) ? 'selected' : ''
+  return `<g class="scale-define-visual ${selectedClass}" data-define-id="${escapeHtml(definition.id)}" data-define-bar="${definition.bar}">${inner.join('')}</g>`
+}
+
 function renderPiano(): void {
+  if (pianoRenderFrame !== undefined) { cancelAnimationFrame(pianoRenderFrame); pianoRenderFrame = undefined }
+  const editingScale = editingScaleDefinition()
+  if (editingScaleId && !editingScale) { editingScaleId = null; activeScaleTrack = null }
+  const isScaleEdit = Boolean(editingScale)
   const track = pianoDisplayTrack(); if (!track) return
-  $('#piano-view').classList.toggle('global-readonly', globalPianoMode)
-  $('#piano-view').classList.toggle('drum-mode', !globalPianoMode && track.type === 'drum')
-  $('#piano-mode-label').classList.toggle('hidden', !globalPianoMode)
+  $('#piano-view').classList.toggle('global-readonly', !isScaleEdit && globalPianoMode)
+  $('#piano-view').classList.toggle('scale-edit-mode', isScaleEdit)
+  $('#piano-view').classList.toggle('drum-mode', !isScaleEdit && !globalPianoMode && track.type === 'drum')
+  $('#piano-mode-label').classList.toggle('hidden', isScaleEdit || !globalPianoMode)
+  $('#scale-edit-bar').classList.toggle('hidden', !isScaleEdit)
+  $('#chord-graph-macro').classList.toggle('ready', !isScaleEdit && !globalPianoMode && (track.type ?? 'instrument') === 'instrument' && selectedNoteIds.size >= 2)
+  $('#back-to-tracks').textContent = isScaleEdit ? '‹ 返回' : '‹ 编曲'
   $('#active-track-name').textContent = track.name; $('#active-track-dot').style.setProperty('--track-color', track.color)
-  pianoSvg.setAttribute('aria-label', globalPianoMode ? '只读全局钢琴窗，音符不可编辑' : '纯律钢琴窗')
-  if (!globalPianoMode && track.type === 'drum') { pianoSvg.setAttribute('aria-label', '鼓轨编辑器'); renderDrumPiano(track); return }
+  pianoSvg.setAttribute('aria-label', isScaleEdit ? '调式定义钢琴窗' : globalPianoMode ? '只读全局钢琴窗，音符不可编辑' : '纯律钢琴窗')
+  if (!isScaleEdit && !globalPianoMode && track.type === 'drum') { pianoSvg.setAttribute('aria-label', '鼓轨编辑器'); renderDrumPiano(track); return }
   const rect = pianoCanvas.getBoundingClientRect(); const width = rect.width || innerWidth; const height = rect.height || innerHeight
   renderedOffsetX = view.offsetX
   const parts: string[] = []
   const renderMargin = width
   const leftBeat = ((-renderMargin - view.offsetX) / view.scale) / 48 - 1
   const rightBeat = ((width + renderMargin - view.offsetX) / view.scale) / 48 + 1
-  const gridStep = project.snap || beatsPerBar()
+  const { beatLength, barLength } = meter(project.signature)
+  const gridStep = project.snap || barLength
   const firstGrid = Math.floor(leftBeat / gridStep) * gridStep
   for (let index = 0, beat = firstGrid; beat <= rightBeat && index < 4096; index++, beat = firstGrid + index * gridStep) {
-    const wholeBeat = Math.abs(beat - Math.round(beat)) < .0001
+    const wholeBeat = Math.abs(beat / beatLength - Math.round(beat / beatLength)) < .0001
     const x = screenX(beat); parts.push(`<line class="grid-line snap-grid ${wholeBeat ? 'beat' : 'subdivision'}" x1="${x}" y1="0" x2="${x}" y2="${height}"/>`)
   }
-  for (let bar = 0; bar <= project.bars; bar++) {
-    const x = screenX(bar * beatsPerBar()); if (x >= -renderMargin && x <= width + renderMargin) parts.push(`<line class="grid-line bar" x1="${x}" y1="0" x2="${x}" y2="${height}"/>`)
+  for (let bar = Math.max(0, Math.ceil(leftBeat / barLength)); bar <= Math.min(project.bars, Math.floor(rightBeat / barLength)); bar++) {
+    const x = screenX(bar * barLength); if (x >= -renderMargin && x <= width + renderMargin) parts.push(`<line class="grid-line bar" x1="${x}" y1="0" x2="${x}" y2="${height}"/>`)
   }
-  const tonic = 261.625565 * 2 ** (project.pitchTonic / 12)
   const scalePitches = tuningPitches(project)
-  for (let octave = -8; octave <= 8; octave++) scalePitches.forEach(pitch => {
-    const y = screenY(tonic * pitch.value * 2 ** octave)
-    if (y > -10 && y < height + 10) parts.push(`<line class="pitch-guide ${Math.abs(pitch.value - 1) < 1e-9 ? 'tonic-line' : ''}" x1="${-renderMargin}" y1="${y}" x2="${width + renderMargin}" y2="${y}"/>`)
-  })
-  if (!globalPianoMode) for (const otherTrack of project.tracks) {
+  const projectTonicHz = tuningTonicFrequency(project)
+  const low = yToHz((height + 10 - view.offsetY) / view.scale), high = yToHz((-10 - view.offsetY) / view.scale)
+  if (editingScale) {
+    let lastPitchY = Infinity
+    for (const pitch of scaleGuideLinesForDefinition(editingScale, projectTonicHz, low, high)) {
+      const y = screenY(pitch.frequency)
+      if (!pitch.tonic && lastPitchY - y < 2) continue
+      lastPitchY = y
+      const styleClass = pitch.tonic ? 'tonic-line' : pitch.style === 'solid' ? 'solid-guide' : 'dashed-guide'
+      parts.push(`<line class="pitch-guide ${styleClass}" x1="${-renderMargin}" y1="${y}" x2="${width + renderMargin}" y2="${y}"/>`)
+    }
+  } else {
+    const scaleSegments = scaleDefinitionSegments(project, leftBeat, rightBeat)
+    if (scaleSegments.length) {
+      if (project.tuningSystem !== 'preset' && scaleSegments[0].startBeat > leftBeat) {
+        const preX1 = -renderMargin
+        const preX2 = Math.min(width + renderMargin, screenX(scaleSegments[0].startBeat))
+        if (preX2 > preX1) {
+          let lastPitchY = Infinity
+          for (const pitch of tuningGrid(project, low, high, scalePitches)) {
+            const y = screenY(pitch.frequency)
+            if (lastPitchY - y < 2) continue
+            lastPitchY = y
+            parts.push(`<line class="pitch-guide ${pitch.tonic ? 'tonic-line' : ''}" x1="${preX1}" y1="${y}" x2="${preX2}" y2="${y}"/>`)
+          }
+        }
+      }
+      for (const segment of scaleSegments) {
+        const x1 = Math.max(-renderMargin, screenX(segment.startBeat))
+        const x2 = Math.min(width + renderMargin, screenX(segment.endBeat))
+        if (x2 <= x1) continue
+        let lastPitchY = Infinity
+        for (const pitch of scaleGuideLinesForDefinition(segment.definition, projectTonicHz, low, high)) {
+          const y = screenY(pitch.frequency)
+          if (!pitch.tonic && lastPitchY - y < 2) continue
+          lastPitchY = y
+          const styleClass = pitch.tonic ? 'tonic-line' : pitch.style === 'solid' ? 'solid-guide' : 'dashed-guide'
+          parts.push(`<line class="pitch-guide ${styleClass}" x1="${x1}" y1="${y}" x2="${x2}" y2="${y}"/>`)
+        }
+      }
+    } else if (project.tuningSystem !== 'preset') {
+      let lastPitchY = Infinity
+      for (const pitch of tuningGrid(project, low, high, scalePitches)) {
+        const y = screenY(pitch.frequency)
+        if (lastPitchY - y < 2) continue
+        lastPitchY = y
+        parts.push(`<line class="pitch-guide ${pitch.tonic ? 'tonic-line' : ''}" x1="${-renderMargin}" y1="${y}" x2="${width + renderMargin}" y2="${y}"/>`)
+      }
+    }
+    for (const definition of effectiveScaleDefinitions(project)) {
+      const visual = renderScaleDefinitionVisual(definition, barLength, beatLength, projectTonicHz, width, height, renderMargin)
+      if (visual) parts.push(visual)
+    }
+  }
+  const pixelsPerBeat = 48 * view.scale
+  const noteLeft = (-renderMargin - view.offsetX) / pixelsPerBeat
+  const noteRight = (width + renderMargin - view.offsetX) / pixelsPerBeat
+  const pitchInView = (y: number) => y >= -50 && y <= height + 50
+  if (!isScaleEdit && !globalPianoMode) for (const otherTrack of project.tracks) {
     if (otherTrack.id === track.id || (otherTrack.type ?? 'instrument') !== 'instrument') continue
-    const otherById = new Map(otherTrack.notes.map(note => [note.id, note]))
-    const otherFrequencyCache = new Map<string, number>()
+    const otherIndex = viewportIndex(otherTrack), otherById = otherIndex.relationships.byId
+    const otherFrequencyOf = createEffectiveNoteFrequency(otherTrack, project, otherById)
+    const otherVisible = visibleNotes(otherTrack, noteLeft, noteRight).filter(note => !note.ghost && pitchInView(screenY(otherFrequencyOf(note))))
     const noteSegments: string[] = [], bandSegments: string[] = []
     const curveSegments = new Map<number, string[]>()
-    for (const note of otherTrack.notes) {
+    for (const note of otherIndex.connectedChildren(otherVisible)) {
       if (!note.parentId || !note.ratio || note.ghost) continue
       const parent = otherById.get(note.parentId); if (!parent || parent.ghost) continue
       const style = intervalConnectionStyle(note.ratio), limit = primeLimit(note.ratio)
       const childBaseX = screenX(note.beat), childLength = note.duration * 48 * view.scale
-      const parentBaseX = screenX(parent.beat), parentLength = parent.duration * 48 * view.scale
-      const cap = (anchor: number) => anchor === 0 ? style.width / 2 : anchor === 1 ? -style.width / 2 : 0
-      const childX = childBaseX + childLength * style.childAnchor + cap(style.childAnchor)
-      let parentX = parentBaseX + parentLength * style.parentAnchor + cap(style.parentAnchor)
-      if (limit === 3 || limit === 5) parentX = childX
-      const childY = screenY(effectiveNoteFrequency(note, otherTrack, otherFrequencyCache)), parentY = screenY(effectiveNoteFrequency(parent, otherTrack, otherFrequencyCache))
-      if (Math.max(childBaseX + childLength, parentBaseX + parentLength) < -renderMargin || Math.min(childBaseX, parentBaseX) > width + renderMargin || (childY < -100 && parentY < -100) || (childY > height + 100 && parentY > height + 100)) continue
+      const { childX, parentX } = intervalConnectionAnchors(childBaseX, childLength, style)
+      const childY = screenY(otherFrequencyOf(note)), parentY = screenY(otherFrequencyOf(parent))
+      if (childBaseX + childLength < -renderMargin - 16 || childBaseX > width + renderMargin + 16 || (childY < -100 && parentY < -100) || (childY > height + 100 && parentY > height + 100)) continue
       if (limit === 7 || limit === 11) {
         const half = style.width / 2
         bandSegments.push(`M ${childX - half} ${childY} L ${childX + half} ${childY} L ${parentX + half} ${parentY} L ${parentX - half} ${parentY} Z`)
@@ -821,9 +994,8 @@ function renderPiano(): void {
         segments.push(`M ${childX} ${childY} Q ${controlX} ${middleY}, ${parentX} ${parentY}`); curveSegments.set(style.width, segments)
       }
     }
-    for (const note of otherTrack.notes) {
-      if (note.ghost) continue
-      const x1 = screenX(note.beat), x2 = screenX(note.beat + note.duration), y = screenY(effectiveNoteFrequency(note, otherTrack, otherFrequencyCache))
+    for (const note of otherVisible) {
+      const x1 = screenX(note.beat), x2 = screenX(note.beat + note.duration), y = screenY(otherFrequencyOf(note))
       if (x2 < -renderMargin || x1 > width + renderMargin || y < -50 || y > height + 50) continue
       noteSegments.push(`M ${x1} ${y} L ${x2} ${y}`)
     }
@@ -831,49 +1003,68 @@ function renderPiano(): void {
     for (const [strokeWidth, segments] of curveSegments) if (segments.length) parts.push(`<path class="other-track-interval" stroke-width="${strokeWidth}" d="${segments.join(' ')}"/>`)
     if (noteSegments.length) parts.push(`<path class="other-track-note" d="${noteSegments.join(' ')}"/>`)
   }
-  const byId = new Map(track.notes.map(note => [note.id, note]))
-  const frequencyCache = new Map<string, number>()
-  const noteIdsWithChildren = new Set(track.notes.map(note => note.parentId).filter((id): id is string => Boolean(id)))
-  const nameCache = new Map<string, string>()
-  for (const note of track.notes) {
+  const index = viewportIndex(track), { byId, childrenByParent } = index.relationships
+  const frequencyOf = isScaleEdit ? (note: JiNote) => note.frequency : createEffectiveNoteFrequency(track, project, byId)
+  const visible = visibleNotes(track, noteLeft, noteRight).filter(note => pitchInView(screenY(frequencyOf(note))))
+  const markerDefs: string[] = []
+  const ghostConnections: string[] = []
+  const solidConnections: string[] = []
+  let markerMaskId = 0
+  for (const note of index.connectedChildren(visible)) {
     if (!note.parentId || !note.ratio) continue
     const parent = byId.get(note.parentId); if (!parent) continue
     const style = intervalConnectionStyle(note.ratio), limit = primeLimit(note.ratio)
     const childBaseX = screenX(note.beat), childLength = note.duration * 48 * view.scale
-    const parentBaseX = screenX(parent.beat), parentLength = parent.duration * 48 * view.scale
-    const cap = (anchor: number) => anchor === 0 ? style.width / 2 : anchor === 1 ? -style.width / 2 : 0
-    const childX = childBaseX + childLength * style.childAnchor + cap(style.childAnchor)
-    let parentX = parentBaseX + parentLength * style.parentAnchor + cap(style.parentAnchor)
-    if (limit === 3 || limit === 5) parentX = childX
-    const childY = screenY(effectiveNoteFrequency(note, track, frequencyCache)), parentY = screenY(effectiveNoteFrequency(parent, track, frequencyCache))
-    if (Math.max(childBaseX + childLength, parentBaseX + parentLength) < -renderMargin || Math.min(childBaseX, parentBaseX) > width + renderMargin || (childY < -100 && parentY < -100) || (childY > height + 100 && parentY > height + 100)) continue
+    const { childX, parentX } = intervalConnectionAnchors(childBaseX, childLength, style)
+    const childY = screenY(frequencyOf(note)), parentY = screenY(frequencyOf(parent))
+    if (childBaseX + childLength < -renderMargin - 16 || childBaseX > width + renderMargin + 16 || (childY < -100 && parentY < -100) || (childY > height + 100 && parentY > height + 100)) continue
     const middleX = (childX + parentX) / 2 + style.middleOffset * view.scale
     const middleY = (childY + parentY) / 2
     const controlX = 2 * middleX - (childX + parentX) / 2
-    const ghostClass = note.ghost || parent.ghost ? 'ghost' : ''
-    if (limit === 7 || limit === 11) {
-      const half = style.width / 2
-      parts.push(`<polygon class="interval-curve interval-band ${ghostClass}" data-prime-limit="${limit}" data-child-anchor="${style.childAnchor}" data-parent-anchor="${style.parentAnchor}" data-middle-offset="${style.middleOffset}" style="--interval-color:${style.color};fill:${style.color};stroke:none" points="${childX - half},${childY} ${childX + half},${childY} ${parentX + half},${parentY} ${parentX - half},${parentY}"/>`)
-    } else {
-      parts.push(`<path class="interval-curve ${ghostClass}" data-prime-limit="${limit}" data-child-anchor="${style.childAnchor}" data-parent-anchor="${style.parentAnchor}" data-middle-offset="${style.middleOffset}" style="--interval-color:${style.color}" stroke-width="${style.width}" d="M ${childX} ${childY} Q ${controlX} ${middleY}, ${parentX} ${parentY}"/>`)
+    const isGhost = Boolean(note.ghost || parent.ghost)
+    const ghostClass = isGhost ? 'ghost' : ''
+    const quality = intervalQualityMarker(note.ratio)
+    const markerGeometry = quality ? intervalQualityGeometry(Math.abs(childY - parentY), view.scale) : null
+    let maskAttr = ''
+    if (quality && markerGeometry) {
+      const id = `iqm-${++markerMaskId}`
+      const pad = Math.max(style.width, markerGeometry.radius + markerGeometry.ringStroke) + 6
+      const minX = Math.min(childX, parentX, controlX) - pad
+      const maxX = Math.max(childX, parentX, controlX) + pad
+      const minY = Math.min(childY, parentY) - pad
+      const maxY = Math.max(childY, parentY) + pad
+      markerDefs.push(`<mask id="${id}" maskUnits="userSpaceOnUse" x="${minX}" y="${minY}" width="${maxX - minX}" height="${maxY - minY}"><rect x="${minX}" y="${minY}" width="${maxX - minX}" height="${maxY - minY}" fill="#fff"/><circle cx="${middleX}" cy="${middleY}" r="${markerGeometry.radius}" fill="#000"/></mask>`)
+      maskAttr = ` mask="url(#${id})"`
     }
+    const curveMarkup = limit === 7 || limit === 11
+      ? (() => {
+          const half = style.width / 2
+          return `<polygon class="interval-curve interval-band ${ghostClass}" data-prime-limit="${limit}" data-child-anchor="${style.childAnchor}" data-parent-anchor="${style.parentAnchor}" data-middle-offset="${style.middleOffset}" style="--interval-color:${style.color};fill:${style.color};stroke:none"${maskAttr} points="${childX - half},${childY} ${childX + half},${childY} ${parentX + half},${parentY} ${parentX - half},${parentY}"/>`
+        })()
+      : `<path class="interval-curve ${ghostClass}" data-prime-limit="${limit}" data-child-anchor="${style.childAnchor}" data-parent-anchor="${style.parentAnchor}" data-middle-offset="${style.middleOffset}" style="--interval-color:${style.color}" stroke-width="${style.width}"${maskAttr} d="M ${childX} ${childY} Q ${controlX} ${middleY}, ${parentX} ${parentY}"/>`
+    const connectionMarkup = quality && markerGeometry
+      ? `<g class="interval-connection ${ghostClass}" data-prime-limit="${limit}" data-quality="${quality}" style="--interval-color:${style.color}">${curveMarkup}${renderIntervalQualityMarker(middleX, middleY, markerGeometry.radius, markerGeometry.ringStroke, limit, quality)}</g>`
+      : curveMarkup
+    ;(isGhost ? ghostConnections : solidConnections).push(connectionMarkup)
   }
-  for (const note of track.notes) {
-    const x1 = screenX(note.beat), x2 = screenX(note.beat + note.duration), y = screenY(effectiveNoteFrequency(note, track, frequencyCache))
-    if (x2 < -renderMargin || x1 > width + renderMargin || y < -50 || y > height + 50) continue
-    const label = escapeHtml(noteName(note, track, nameCache, scalePitches, byId))
-    const noteColor = note.color || '#ffffff'
-    if (!note.parentId && noteIdsWithChildren.has(note.id)) parts.push(`<polygon class="root-marker" style="--note-color:${noteColor}" points="${x1 - 13},${y} ${x1 - 5},${y - 5} ${x1 - 5},${y + 5}"/>`)
+  if (markerDefs.length) parts.push(`<defs>${markerDefs.join('')}</defs>`)
+  if (ghostConnections.length) parts.push(...ghostConnections)
+  if (solidConnections.length) parts.push(...solidConnections)
+  for (const note of visible) {
+    const x1 = screenX(note.beat), x2 = screenX(note.beat + note.duration), y = screenY(frequencyOf(note))
+    const label = escapeHtml(noteName(note, track, frequencyOf(note), scalePitches, byId))
+    const noteColor = escapeHtml(note.color || '#ffffff')
+    if (!note.parentId && (isScaleEdit || childrenByParent.has(note.id))) parts.push(`<polygon class="root-marker" style="--note-color:${noteColor}" points="${x1 - 5},${y} ${x1 - 13},${y - 5} ${x1 - 13},${y + 5}"/>`)
     const labelSize = clamp(6, 9 * view.scale, 12), labelStroke = clamp(1.25, 2.25 * view.scale, 2.75)
     const ratioLabel = note.ratio && !DEFAULT_INTERVAL_RATIOS.has(`${note.ratio.numerator}/${note.ratio.denominator}`)
-      ? `<tspan class="ratio-text"> · ${ratioText(note)}</tspan>` : ''
-    parts.push(`<g data-note-id="${note.id}" data-ghost="${Boolean(note.ghost)}" style="--note-color:${noteColor}"><line class="pitch-line ${note.muted ? 'muted' : ''} ${note.ghost ? 'ghost' : ''} ${selectedNoteIds.has(note.id) ? 'selected' : ''}" x1="${x1}" y1="${y}" x2="${x2}" y2="${y}"/><line class="note-hit" x1="${x1}" y1="${y}" x2="${x2}" y2="${y}"/><text class="piano-label" style="font-size:${labelSize}px;stroke-width:${labelStroke}px" x="${x1 + 5 * view.scale}" y="${y + labelSize * .34}">${label}${ratioLabel}</text></g>`)
+      ? `<tspan class="ratio-text"> · ${escapeHtml(ratioText(note))}</tspan>` : ''
+    parts.push(`<g data-note-id="${escapeHtml(note.id)}" data-ghost="${Boolean(note.ghost)}" style="--note-color:${noteColor}"><line class="pitch-line ${note.muted ? 'muted' : ''} ${note.ghost ? 'ghost' : ''} ${selectedNoteIds.has(note.id) ? 'selected' : ''}" x1="${x1}" y1="${y}" x2="${x2}" y2="${y}"/><line class="note-hit" x1="${x1}" y1="${y}" x2="${x2}" y2="${y}"/><text class="piano-label" style="font-size:${labelSize}px;stroke-width:${labelStroke}px" x="${x1 + 5 * view.scale}" y="${y + labelSize * .34}">${label}${ratioLabel}</text></g>`)
   }
   for (const annotation of track.annotations) {
     const x = screenX(annotation.beat), y = screenY(annotation.frequency)
     if (x < -renderMargin - 260 || x > width + renderMargin || y < -130 || y > height + 20) continue
     const editing = annotation.id === editingAnnotationId
-    parts.push(`<foreignObject class="annotation-object" data-annotation-id="${annotation.id}" x="${x}" y="${y}" width="260" height="96"><div xmlns="http://www.w3.org/1999/xhtml" class="piano-annotation" data-annotation-id="${annotation.id}" ${editing ? 'contenteditable="true" spellcheck="true" data-editing="true"' : ''}>${sanitizeRichText(annotation.html)}</div></foreignObject>`)
+    parts.push(`<foreignObject class="annotation-object" data-annotation-id="${escapeHtml(annotation.id)}" x="${x}" y="${y}" width="260" height="96"><div xmlns="http://www.w3.org/1999/xhtml" class="piano-annotation" data-annotation-id="${escapeHtml(annotation.id)}" ${editing ? 'contenteditable="true" spellcheck="true" data-editing="true"' : ''}>${sanitizeRichText(annotation.html)}</div></foreignObject>`)
   }
   if (selectionBox) {
     const x = Math.min(selectionBox.x1, selectionBox.x2), y = Math.min(selectionBox.y1, selectionBox.y2)
@@ -886,45 +1077,45 @@ function renderPiano(): void {
 function centrePiano(track: Track): void {
   if (track.type === 'drum') {
     view.scale = 1; view.offsetX = DRUM_PAD_WIDTH + 24
-    view.offsetY = Math.max(58, (innerHeight - 61 - audio.getDrumVoices(track).length * DRUM_ROW_HEIGHT) / 2)
+    view.offsetY = Math.max(58, (innerHeight - 61 - drumVoices(track).length * DRUM_ROW_HEIGHT) / 2)
     return
   }
-  const frequencyCache = new Map<string, number>()
-  const pitches = track.notes.length ? track.notes.map(note => hzToY(effectiveNoteFrequency(note, track, frequencyCache))).sort((a, b) => a - b) : [hzToY(440)]
+  const frequencyOf = createEffectiveNoteFrequency(track, project)
+  const pitches = track.notes.length ? track.notes.map(note => hzToY(frequencyOf(note))).sort((a, b) => a - b) : [hzToY(440)]
   const middle = pitches[Math.floor(pitches.length / 2)]
-  view.scale = 1; view.offsetX = 85 - Math.min(...track.notes.map(note => note.beat), 0) * 48; view.offsetY = innerHeight * .47 - middle
+  view.scale = 1; view.offsetX = 85 - track.notes.reduce((first, note) => Math.min(first, note.beat), 0) * 48; view.offsetY = innerHeight * .47 - middle
 }
 function openPiano(trackId: string, noteId?: string): void {
   const track = project.tracks.find(item => item.id === trackId)
   if (!track || track.type === 'audio') { if (track) activeTrackId = track.id; selectOnly(null); renderOverview(); return }
-  globalPianoMode = false; activeTrackId = trackId; selectOnly(noteId ?? null); if (track.type === 'drum' && activeTool === 'text') activeTool = 'pen'; centrePiano(track)
+  editingScaleId = null; activeScaleTrack = null; savedPianoView = null
+  globalPianoMode = false; activeTrackId = trackId; selectOnly(noteId ?? null); if (track.type === 'drum' && (activeTool === 'text' || activeTool === 'define')) activeTool = 'pen'; centrePiano(track)
   $('#track-view').classList.add('hidden'); $('#piano-view').classList.remove('hidden'); closePopups(); updateToolUi(false); renderPiano(); renderSettings()
 }
 function openGlobalPiano(): void {
   const instrumentTracks = project.tracks.filter(track => (track.type ?? 'instrument') === 'instrument')
   if (!instrumentTracks.length) return toast('当前工程没有可显示的有音高乐器轨', true)
+  editingScaleId = null; activeScaleTrack = null; savedPianoView = null
   if ((activeTrack().type ?? 'instrument') !== 'instrument') activeTrackId = instrumentTracks[0].id
-  globalPianoMode = true; selectOnly(null); selectionBox = null; centrePiano(pianoDisplayTrack())
+  globalPianoMode = true; globalDisplayTrack = undefined
+  selectOnly(null); selectionBox = null; centrePiano(pianoDisplayTrack())
   $('#track-view').classList.add('hidden'); $('#piano-view').classList.remove('hidden'); closePopups(); updateToolUi(false); renderPiano()
 }
 function closePiano(): void {
+  cancelPointerGesture?.()
+  if (editingScaleId) { closeScaleEditor(); return }
   closePopups(); globalPianoMode = false
   $('#piano-view').classList.add('hidden'); $('#piano-view').classList.remove('global-readonly'); $('#track-view').classList.remove('hidden'); renderOverview()
 }
 
-function descendants(track: Track, parentId: string): JiNote[] {
-  const ids = new Set([parentId]); let changed = true
-  while (changed) { changed = false; for (const note of track.notes) if (note.parentId && ids.has(note.parentId) && !ids.has(note.id)) { ids.add(note.id); changed = true } }
-  return track.notes.filter(note => ids.has(note.id) && note.id !== parentId)
-}
 function recalculateChildren(track: Track, parentId: string): void {
-  recalculateRatioDescendants(project, track, parentId)
+  recalculateRatioDescendants(indexNoteRelationships(track.notes), [parentId])
 }
 function addRootAt(clientX: number, clientY: number): void {
   const track = activeTrack(); checkpoint()
   const rawFrequency = clamp(8, yToHz(worldPitchY(clientY)), 24000)
   const beat = clamp(0, snap(worldBeat(clientX)), totalBeats() - MIN_NOTE_DURATION)
-  const note: JiNote = { id: uid('note'), trackId: track.id, beat, duration: Math.min(currentNoteDuration, totalBeats() - beat), frequency: snapFrequency(rawFrequency), velocity: .8 }
+  const note: JiNote = { id: uid('note'), trackId: track.id, beat, duration: Math.min(currentNoteDuration, totalBeats() - beat), frequency: snapFrequency(rawFrequency, beat), velocity: .8 }
   track.notes.push(note); selectOnly(note.id); renderPiano(); commit(); void auditionNote(track, note)
 }
 
@@ -944,22 +1135,28 @@ function repositionOpenNoteMenu(): void {
 function showNoteMenu(noteId: string, clientX: number, clientY: number): void {
   const found = findNote(noteId); if (!found) return
   selectOnly(noteId); renderPiano(); closePopups(false)
-  const { note } = found; const menu = $(note.parentId ? '#note-menu' : '#root-menu')
-  const isDrum = found.track.type === 'drum'
+  const { note } = found, isDrum = found.track.type === 'drum'
+  const isDerived = !isDrum && Boolean(note.parentId && note.ratio)
+  const menu = $(isDerived ? '#note-menu' : '#root-menu')
   menu.querySelectorAll<HTMLElement>('[data-chord-menu]').forEach(section => renderChordChoices(section, Number(section.dataset.limit) || 5))
   menu.classList.toggle('drum-menu', isDrum)
   $('#root-hz').contentEditable = isDrum ? 'false' : 'true'
-  $('#drum-note-voice').innerHTML = audio.getDrumVoices(found.track).map(voice => `<option value="${voice.id}">${voice.midi} · ${escapeHtml(voice.name)}</option>`).join('')
-  $('#drum-note-voice').value = note.drumId || 'kick'
-  const frequency = effectiveNoteFrequency(note, found.track)
-  if (note.parentId && note.ratio) {
+  let drumName = ''
+  if (isDrum) {
+    const voices = drumVoices(found.track), drum = drumVoiceForNote(found.track, note)
+    $('#drum-note-voice').innerHTML = voices.map(voice => `<option value="${voice.id}">${voice.midi} · ${escapeHtml(voice.name)}</option>`).join('')
+    $('#drum-note-voice').value = drum.id
+    drumName = voices.find(voice => voice.id === drum.id)?.name ?? drum.name
+  }
+  const frequency = found.track.id === '__scale_edit__' ? note.frequency : createEffectiveNoteFrequency(found.track, project)(note)
+  if (isDerived) {
     const frequencyText = frequency.toFixed(3), hzField = $('#note-hz')
     hzField.textContent = frequencyText; hzField.dataset.displayedValue = frequencyText; hzField.dataset.noteId = note.id; $('#note-name-ratio').textContent = `${noteName(note, found.track)} · ${ratioText(note)}`
     renderEdoPosition('#note-edo-position', note, frequency)
     $('#note-volume').value = String(Math.round(note.velocity * 100)); $('#note-mute').classList.toggle('active', Boolean(note.muted)); $('#note-color').value = note.color || '#ffffff'
   } else {
     const frequencyText = frequency.toFixed(3), hzField = $('#root-hz')
-    hzField.textContent = frequencyText; hzField.dataset.displayedValue = frequencyText; hzField.dataset.noteId = note.id; $('#root-note-name').textContent = isDrum ? (audio.getDrumVoices(found.track).find(voice => voice.id === note.drumId)?.name || drumVoice(note.drumId).name) : noteName(note, found.track)
+    hzField.textContent = frequencyText; hzField.dataset.displayedValue = frequencyText; hzField.dataset.noteId = note.id; $('#root-note-name').textContent = isDrum ? drumName : noteName(note, found.track, frequency)
     renderEdoPosition('#root-edo-position', note, frequency)
     $('#root-volume').value = String(Math.round(note.velocity * 100)); $('#root-mute').classList.toggle('active', Boolean(note.muted)); $('#root-color').value = note.color || '#ffffff'
   }
@@ -1029,6 +1226,86 @@ function closePopups(clearSelection = false): void {
   if (clearSelection) { selectOnly(null); renderPiano() }
 }
 
+function initScaleEditPresetOptions(): void {
+  const select = $('#scale-edit-preset') as HTMLSelectElement
+  if (select.options.length) return
+  select.innerHTML = [
+    '<option value="">自定义</option>',
+    ...SCALE_PRESETS.map(preset => `<option value="${escapeHtml(preset.id)}">${escapeHtml(preset.name)}</option>`),
+    '<option value="__tonic__">仅主音</option>'
+  ].join('')
+}
+
+function syncScaleEditHeader(): void {
+  const definition = editingScaleDefinition()
+  if (!definition) return
+  initScaleEditPresetOptions()
+  $('#scale-edit-name').value = definition.name ?? ''
+  $('#scale-edit-bar-num').value = String(definition.bar)
+  const presetSelect = $('#scale-edit-preset') as HTMLSelectElement
+  presetSelect.value = definition.presetId && SCALE_PRESETS.some(preset => preset.id === definition.presetId) ? definition.presetId : ''
+}
+
+function openScaleEditor(definitionId: string): void {
+  const definition = (project.scaleDefinitions ?? []).find(item => item.id === definitionId)
+  if (!definition) return
+  cancelPointerGesture?.()
+  closePopups(false)
+  audio.stop(); setPlayState(false)
+  if (!editingScaleId) savedPianoView = { offsetX: view.offsetX, offsetY: view.offsetY, scale: view.scale }
+  editingScaleId = definition.id
+  globalPianoMode = false
+  selectOnly(null); selectionBox = null
+  const track = rebuildActiveScaleTrack()
+  syncScaleEditHeader()
+  if (track) {
+    centrePiano(track)
+    view.scale = 1.35
+    const tonicHz = definition.tonicHz ?? tuningTonicFrequency(project)
+    view.offsetX = Math.max(120, innerWidth * 0.22)
+    view.offsetY = innerHeight * 0.48 - hzToY(tonicHz) * view.scale
+  }
+  updateToolUi(false)
+  renderPiano()
+}
+
+function createOrOpenScaleEditor(bar: number): void {
+  const targetBar = Math.max(1, Math.round(bar))
+  const existing = effectiveScaleDefinitions(project).find(item => item.bar === targetBar)
+  if (existing) { openScaleEditor(existing.id); return }
+  const defaultPreset = SCALE_PRESETS[0]
+  const created = createScaleDefinition({
+    id: uid('scale'),
+    bar: targetBar,
+    name: defaultPreset.name,
+    presetId: defaultPreset.id,
+    nodes: buildPresetScaleNodes(defaultPreset.id)
+  })
+  checkpoint()
+  const list = [...(project.scaleDefinitions ?? []).filter(item => item.bar !== targetBar), created].sort((a, b) => a.bar - b.bar)
+  project.scaleDefinitions = list
+  if (targetBar > project.bars) project.bars = targetBar
+  commit(`第 ${targetBar} 小节 · ${defaultPreset.name}`)
+  openScaleEditor(created.id)
+}
+
+function closeScaleEditor(): void {
+  if (!editingScaleId) return
+  syncActiveScaleDefinition()
+  closePopups(false)
+  editingScaleId = null
+  activeScaleTrack = null
+  if (savedPianoView) {
+    view.offsetX = savedPianoView.offsetX
+    view.offsetY = savedPianoView.offsetY
+    view.scale = savedPianoView.scale
+    savedPianoView = null
+  }
+  selectOnly(null); selectionBox = null
+  updateToolUi(false)
+  renderPiano()
+}
+
 function addRatioChild(parent: JiNote, track: Track, numeratorId: string, denominatorId: string, directionId: string): void {
   try {
     const ratio = parseRatio($(numeratorId).value, $(denominatorId).value, $(directionId).value === 'down' ? 'down' : 'up')
@@ -1042,6 +1319,26 @@ function moveSelectedByRatio(numeratorId: string, denominatorId: string, directi
   const found = findNote(selectedNoteId); if (!found) return
   try {
     const ratio = parseRatio($(numeratorId).value, $(denominatorId).value, $(directionId).value === 'down' ? 'down' : 'up')
+    if (editingScaleId) {
+      const index = viewportIndex(found.track).relationships
+      if (found.note.parentId) {
+        const parent = index.byId.get(found.note.parentId)
+        if (!parent) return
+        const frequency = parent.frequency * ratioValue(ratio)
+        if (frequency < 8 || frequency > 24000) throw new Error('结果频率超出可播放范围')
+        checkpoint()
+        found.note.ratio = ratio
+        found.note.frequency = frequency
+      } else {
+        const frequency = found.note.frequency * ratioValue(ratio)
+        if (frequency < 8 || frequency > 24000) throw new Error('结果频率超出可播放范围')
+        checkpoint()
+        found.note.frequency = frequency
+      }
+      recalculateRatioDescendants(index, [found.note.id])
+      closePopups(); renderPiano(); commit(); void auditionNote(found.track, found.note)
+      return
+    }
     const frequency = found.note.frequency * ratioValue(ratio)
     if (frequency < 8 || frequency > 24000) throw new Error('结果频率超出可播放范围')
     checkpoint()
@@ -1051,61 +1348,150 @@ function moveSelectedByRatio(numeratorId: string, denominatorId: string, directi
     closePopups(); renderPiano(); commit(); void auditionNote(found.track, moved)
   } catch (error) { toast(error instanceof Error ? error.message : '音程比无效', true) }
 }
-function deleteSelected(): void {
-  const track = activeTrack(); if (!selectedNoteIds.size) return
-  checkpoint(); const remove = new Set<string>()
-  for (const id of selectedNoteIds) {
-    const note = track.notes.find(item => item.id === id); if (!note) continue
-    remove.add(id); for (const child of descendants(track, id)) remove.add(child.id)
+function selectedNoteTree(track: Track): Set<string> {
+  const ids = new Set(selectedNoteIds)
+  if (track.type !== 'drum') {
+    for (const child of ratioDescendants(indexNoteRelationships(track.notes), selectedNoteIds)) ids.add(child.id)
   }
-  track.notes = track.notes.filter(note => !remove.has(note.id)); selectOnly(null); closePopups(); renderAll(); commit()
+  return ids
+}
+function deleteSelected(): void {
+  const track = activeTrack()
+  const hasNotes = selectedNoteIds.size > 0
+  const hasScales = !editingScaleId && selectedScaleIds.size > 0
+  if (!hasNotes && !hasScales) return
+  if (editingScaleId) {
+    const removable = new Set([...selectedNoteIds].filter(id => track.notes.some(note => note.id === id && note.parentId)))
+    if (!removable.size) return toast('主音不可删除', true)
+    checkpoint()
+    const remove = new Set(removable)
+    for (const child of ratioDescendants(indexNoteRelationships(track.notes), removable)) remove.add(child.id)
+    track.notes = track.notes.filter(note => !remove.has(note.id)); selectOnly(null); closePopups(); commit()
+    return
+  }
+  checkpoint()
+  if (hasNotes) {
+    const remove = selectedNoteTree(track)
+    track.notes = track.notes.filter(note => !remove.has(note.id))
+  }
+  if (hasScales) {
+    project.scaleDefinitions = (project.scaleDefinitions ?? []).filter(item => !selectedScaleIds.has(item.id))
+  }
+  selectOnly(null); closePopups(); renderAll(); commit()
+}
+function selectionSummary(noteCount: number, scaleCount: number): string {
+  const parts: string[] = []
+  if (noteCount) parts.push(`${noteCount} 个音符`)
+  if (scaleCount) parts.push(`${scaleCount} 个调式`)
+  return parts.join('、')
+}
+function generateChordGraphFromSelection(): void {
+  if (editingScaleId || globalPianoMode) return
+  const track = activeTrack()
+  if ((track.type ?? 'instrument') !== 'instrument') return toast('鼓轨不支持生成和音图', true)
+  const eligible = track.notes.filter(note => selectedNoteIds.has(note.id) && !note.ghost && Number.isFinite(note.frequency) && note.frequency > 0)
+  if (eligible.length < 2) return toast('请先选择至少 2 个和弦音', true)
+  checkpoint()
+  const result = buildChordHarmonicGraph(track, selectedNoteIds)
+  if (!result.linkedCount) return toast('请先选择至少 2 个和弦音', true)
+  closePopups(false)
+  renderAll()
+  commit(result.chordCount > 1 ? `已为 ${result.chordCount} 个和弦生成和音图` : '已生成和音图')
 }
 function copySelectedNotes(): void {
   const track = activeTrack(), selected = track.notes.filter(note => selectedNoteIds.has(note.id))
-  if (!selected.length) return toast('请先选择音符', true)
-  clipboardNotes = selected.map(note => ({ ...note, ratio: note.ratio ? { ...note.ratio } : undefined }))
+  const selectedScales = editingScaleId ? [] : effectiveScaleDefinitions(project).filter(item => selectedScaleIds.has(item.id))
+  if (!selected.length && !selectedScales.length) return toast('请先选择音符或调式', true)
+  clipboardNotes = selected.length ? selected.map(note => ({ ...note, ratio: note.ratio ? { ...note.ratio } : undefined })) : null
+  clipboardScales = selectedScales.length ? selectedScales.map(cloneScaleDefinition) : null
   clipboardTrackType = track.type ?? 'instrument'
-  closePopups(false); toast(`已复制 ${selected.length} 个音符`)
+  closePopups(false); toast(`已复制 ${selectionSummary(selected.length, selectedScales.length)}`)
 }
 function selectAllNotes(): void {
   const notes = activeTrack().notes
   selectedNoteIds = new Set(notes.map(note => note.id)); selectedNoteId = notes.at(-1)?.id ?? null
+  selectedScaleIds = new Set()
   closePopups(false); renderAll()
   if (!notes.length) toast('当前轨道没有音符', true)
 }
 function cutSelectedNotes(): void {
-  const track = activeTrack(); if (!selectedNoteIds.size) return toast('请先选择音符', true)
-  const remove = new Set<string>()
-  for (const id of selectedNoteIds) {
-    const note = track.notes.find(item => item.id === id); if (!note) continue
-    remove.add(id); for (const child of descendants(track, id)) remove.add(child.id)
-  }
+  const track = activeTrack()
+  const remove = selectedNoteTree(track)
   const cutNotes = track.notes.filter(note => remove.has(note.id))
-  if (!cutNotes.length) return toast('请先选择音符', true)
-  clipboardNotes = cutNotes.map(note => ({ ...note, ratio: note.ratio ? { ...note.ratio } : undefined }))
+  const cutScales = editingScaleId ? [] : effectiveScaleDefinitions(project).filter(item => selectedScaleIds.has(item.id))
+  if (!cutNotes.length && !cutScales.length) return toast('请先选择音符或调式', true)
+  clipboardNotes = cutNotes.length ? cutNotes.map(note => ({ ...note, ratio: note.ratio ? { ...note.ratio } : undefined })) : null
+  clipboardScales = cutScales.length ? cutScales.map(cloneScaleDefinition) : null
   clipboardTrackType = track.type ?? 'instrument'
-  checkpoint(); track.notes = track.notes.filter(note => !remove.has(note.id)); selectOnly(null)
-  closePopups(false); renderAll(); commit(`已剪切 ${cutNotes.length} 个音符`)
+  checkpoint()
+  if (cutNotes.length) track.notes = track.notes.filter(note => !remove.has(note.id))
+  if (cutScales.length) project.scaleDefinitions = (project.scaleDefinitions ?? []).filter(item => !selectedScaleIds.has(item.id))
+  selectOnly(null)
+  closePopups(false); renderAll(); commit(`已剪切 ${selectionSummary(cutNotes.length, cutScales.length)}`)
 }
 function pasteSelectedNotes(): void {
-  if (!clipboardNotes?.length) return toast('剪贴板中没有音符', true)
-  const track = activeTrack(), source = clipboardNotes
-  if ((track.type ?? 'instrument') !== clipboardTrackType) return toast('鼓击与有音高音符不能跨类型粘贴', true)
-  const firstBeat = Math.min(...source.map(note => note.beat)), lastBeat = Math.max(...source.map(note => note.beat + note.duration))
-  const targetBeat = clamp(0, snap(currentBeat), Math.max(0, totalBeats() - (lastBeat - firstBeat)))
-  const ids = new Map(source.map(note => [note.id, uid('note')]))
+  const hasNotes = Boolean(clipboardNotes?.length)
+  const hasScales = !editingScaleId && Boolean(clipboardScales?.length)
+  if (!hasNotes && !hasScales) return toast('剪贴板为空', true)
+  const track = activeTrack()
+  if (hasNotes && (track.type ?? 'instrument') !== clipboardTrackType) return toast('鼓击与有音高音符不能跨类型粘贴', true)
+  const { barLength } = meter(project.signature)
+  const sourceNotes = hasNotes ? clipboardNotes! : []
+  const sourceScales = hasScales ? clipboardScales! : []
+  const firstNoteBeat = sourceNotes.length ? Math.min(...sourceNotes.map(note => note.beat)) : Infinity
+  const lastNoteBeat = sourceNotes.length ? Math.max(...sourceNotes.map(note => note.beat + note.duration)) : 0
+  const firstScaleBar = sourceScales.length ? Math.min(...sourceScales.map(item => item.bar)) : Infinity
+  const firstScaleBeat = Number.isFinite(firstScaleBar) ? (firstScaleBar - 1) * barLength : Infinity
+  const anchorBeat = Math.min(firstNoteBeat, firstScaleBeat)
+  const targetBeat = sourceNotes.length
+    ? clamp(0, snap(currentBeat), Math.max(0, totalBeats() - (lastNoteBeat - firstNoteBeat)))
+    : Math.max(0, currentBeat)
+  const barShift = sourceNotes.length
+    ? Math.round((targetBeat - anchorBeat) / barLength)
+    : Math.max(1, Math.floor(currentBeat / barLength + 1e-9) + 1) - firstScaleBar
   checkpoint()
-  const copies = source.map(note => {
-    const internalParent = note.parentId ? ids.get(note.parentId) : undefined
-    return { ...note, id: ids.get(note.id)!, trackId: track.id, beat: targetBeat + note.beat - firstBeat, parentId: internalParent, ratio: internalParent && note.ratio ? { ...note.ratio } : undefined }
-  })
-  track.notes.push(...copies); selectedNoteIds = new Set(copies.map(note => note.id)); selectedNoteId = copies.at(-1)?.id ?? null
-  closePopups(false); renderAll(); commit(`已粘贴 ${copies.length} 个音符`)
+  const pastedNotes: JiNote[] = []
+  if (sourceNotes.length) {
+    const ids = new Map(sourceNotes.map(note => [note.id, uid('note')]))
+    for (const note of sourceNotes) {
+      const internalParent = note.parentId ? ids.get(note.parentId) : undefined
+      pastedNotes.push({ ...note, id: ids.get(note.id)!, trackId: track.id, beat: Math.max(0, targetBeat + note.beat - anchorBeat), parentId: internalParent, ratio: internalParent && note.ratio ? { ...note.ratio } : undefined })
+    }
+    track.notes.push(...pastedNotes)
+  }
+  const pastedScales: ScaleDefinition[] = []
+  if (sourceScales.length) {
+    let nextDefs = [...(project.scaleDefinitions ?? [])]
+    for (const scale of sourceScales) {
+      const targetBar = Math.max(1, scale.bar + barShift)
+      const copy = createScaleDefinition({
+        ...cloneScaleDefinition(scale),
+        id: uid('scale'),
+        bar: targetBar
+      })
+      nextDefs = nextDefs.filter(item => item.bar !== targetBar)
+      nextDefs.push(copy)
+      pastedScales.push(copy)
+      if (targetBar > project.bars) project.bars = targetBar
+    }
+    nextDefs.sort((a, b) => a.bar - b.bar)
+    project.scaleDefinitions = nextDefs
+  }
+  selectedNoteIds = new Set(pastedNotes.map(note => note.id))
+  selectedNoteId = pastedNotes.at(-1)?.id ?? null
+  selectedScaleIds = new Set(pastedScales.map(item => item.id))
+  closePopups(false); renderAll(); commit(`已粘贴 ${selectionSummary(pastedNotes.length, pastedScales.length)}`)
 }
 
 function updatePosition(beat: number): void {
   const previousBeat = currentBeat
-  currentBeat = clamp(0, beat, totalBeats()); const barLength = beatsPerBar(), bar = Math.floor(currentBeat / barLength) + 1, inside = currentBeat % barLength, beatNo = Math.floor(inside) + 1, tick = Math.floor((inside % 1) * 96)
+  const { beatLength, numerator, barLength } = meter(project.signature)
+  currentBeat = clamp(0, beat, totalBeats())
+  const position = currentBeat / beatLength
+  const wholeBeat = Math.floor(position + 1e-8)
+  const bar = Math.floor(wholeBeat / numerator) + 1
+  const beatNo = wholeBeat % numerator + 1
+  const tick = Math.max(0, Math.floor((position - wholeBeat) * 96))
   if ((audio.playing || currentBeat === 0) && !$('#piano-view').classList.contains('hidden')) {
     const pixelsPerBeat = 48 * view.scale
     if (playbackFollowMode === 'locked') {
@@ -1156,6 +1542,9 @@ function cyclePlaybackFollow(): void {
 function seekToBeat(beat: number): void { audio.stop(); setPlayState(false); updatePosition(clamp(0, beat, totalBeats())) }
 async function togglePlay(): Promise<void> {
   if (audio.playing) { audio.stop(); setPlayState(false); return }
+  await playFromCurrentPosition()
+}
+async function playFromCurrentPosition(): Promise<void> {
   try { setPlayState(true); await audio.play(projectWithEffectiveFrequencies(), currentBeat >= totalBeats() ? 0 : currentBeat, updatePosition, () => setPlayState(false)) }
   catch (error) { setPlayState(false); toast(error instanceof Error ? error.message : '无法播放', true) }
 }
@@ -1171,41 +1560,36 @@ function toBytes(value: unknown): Uint8Array {
 }
 async function importAudioTrack(): Promise<void> {
   try {
-    let result: { path?: string; name: string; bytes: Uint8Array } | null = null
+    const target = project
+    let result: { path?: string; name: string; bytes: Uint8Array; file?: File } | null = null
     if (window.desktop) {
       const file = await window.desktop.openAudio()
       if (file?.bytes) result = { path: file.path, name: file.name || '音频', bytes: toBytes(file.bytes) }
     } else {
       const input = $('#fallback-file') as HTMLInputElement; input.accept = 'audio/*,.wav,.mp3,.ogg,.flac,.m4a,.aac,.webm'; input.value = ''
       const file = await new Promise<File | null>(resolve => { input.onchange = () => resolve(input.files?.[0] ?? null); input.click() })
-      if (file) result = { name: file.name, bytes: new Uint8Array(await file.arrayBuffer()) }
+      if (file) result = { name: file.name, bytes: new Uint8Array(await file.arrayBuffer()), file }
     }
-    if (!result) return
+    if (!result || target !== project) return
     const track = makeAudioTrack(project.tracks.length, result.name, result.path), clip = track.audioClips[0]
-    await audio.loadAudioClip(clip, result.bytes)
+    importingAudioTracks.add(track)
+    try { await audio.loadAudioClip(clip, result.bytes) }
+    finally { importingAudioTracks.delete(track) }
+    if (target !== project) return
+    if (result.file) browserAudioFiles.set(clip.id, result.file)
     checkpoint(); project.tracks.push(track); activeTrackId = track.id; selectOnly(null)
-    const clipEndBeat = clip.beat + clip.sourceDuration * project.bpm / 60
-    project.bars = clamp(4, Math.max(project.bars, Math.ceil(clipEndBeat / beatsPerBar())), 256)
+    project.bars = projectBarsForContent(project)
     renderAll(); commit(`已导入音频轨：${track.name}`)
   } catch (error) { toast(`音频导入失败：${error instanceof Error ? error.message : '无法解码音频'}`, true) }
 }
 function applySf2Program(track: Track, index: number, resetView = true): void {
   const program = audio.getPrograms(track.id)[index]; if (!program) return
   audio.selectProgram(track.id, index)
-  track.instrument.programIndex = index; track.instrument.programName = program.name
-  track.instrument.bank = program.bank; track.instrument.missing = false
-  const wasDrum = track.type === 'drum'
-  track.type = program.bank === 128 ? 'drum' : 'instrument'
-  if (track.type === 'drum') {
-    const levels = { ...track.drumVolumes }
-    for (const voice of DRUM_VOICES) if (levels[voice.id] !== undefined && levels[`midi-${voice.midi}`] === undefined) levels[`midi-${voice.midi}`] = levels[voice.id]
-    track.drumVolumes = levels
-    for (const note of track.notes) {
-      const midi = wasDrum ? drumVoice(note.drumId).midi : clamp(0, Math.round(69 + 12 * Math.log2(note.frequency / 440)), 127)
-      note.drumId = `midi-${midi}`; note.frequency = 440 * 2 ** ((midi - 69) / 12)
-      delete note.parentId; delete note.ratio; delete note.ghost
-    }
-  } else if (wasDrum) for (const note of track.notes) delete note.drumId
+  setSf2Program(track, index, program)
+  if (resetView) {
+    track.instrument.midiProgram = program.program
+    track.instrument.midiBank = program.bank
+  }
   if (resetView && activeTrackId === track.id) { closePopups(); centrePiano(track) }
 }
 
@@ -1219,6 +1603,7 @@ async function chooseSf2(track: Track): Promise<void> {
       if (file) result = { name: file.name, bytes: new Uint8Array(await file.arrayBuffer()) }
     }
     if (!result) return
+    if ((result.name ?? '').toLowerCase() === BUNDLED_SOUNDFONTS.pc98.fileName.toLowerCase()) pc98Available = true
     const recovering = track.instrument.kind === 'sf2' && (track.instrument.missing || !audio.hasFont(track.id))
     const targets = recovering ? project.tracks.filter(item => item.instrument.kind === 'sf2' && item.instrument.name === track.instrument.name && (item.instrument.missing || !audio.hasFont(item.id))) : [track]
     checkpoint()
@@ -1238,18 +1623,68 @@ async function chooseSf2(track: Track): Promise<void> {
 }
 let restoringFonts: Promise<void> | undefined
 let restoringProject: JiProject | undefined
+let pc98Available: boolean | undefined
+let pc98CheckPromise: Promise<boolean> | undefined
+let slimSoundfontNotified = false
+
+async function checkPc98Available(): Promise<boolean> {
+  if (!window.desktop?.hasBuiltinSound) return true
+  try {
+    return await window.desktop.hasBuiltinSound(BUNDLED_SOUNDFONTS.pc98.fileName)
+  } catch {
+    return false
+  }
+}
+
+function ensurePc98Available(): Promise<boolean> {
+  if (pc98Available !== undefined) return Promise.resolve(pc98Available)
+  pc98CheckPromise ??= checkPc98Available().then(available => {
+    if (pc98Available === undefined) pc98Available = available
+    pc98CheckPromise = undefined
+    return pc98Available
+  })
+  return pc98CheckPromise
+}
+
+function applySlimFallbackToTrack(track: Track, melodyIndex: number): void {
+  if (track.type === 'drum') {
+    const kit = DRUM_KITS[0]
+    track.instrument = { kind: 'synth', synthId: kit.id, name: kit.name, programIndex: 0 }
+    return
+  }
+  const definition = BUILTIN_INSTRUMENTS[melodyIndex % BUILTIN_INSTRUMENTS.length]
+  track.instrument = { kind: 'builtin', builtinId: definition.id, name: definition.name, programIndex: 0 }
+}
+
+function isFreshUnsavedBundledPc98Project(target: JiProject): boolean {
+  return freshDefaultProjects.has(target)
+    && !projectPath
+    && target.tracks.length > 0
+    && target.tracks.every(track =>
+      track.notes.length === 0
+      && (track.audioClips?.length ?? 0) === 0
+      && track.instrument.kind === 'sf2'
+      && track.instrument.bundledId === 'pc98')
+}
+
 async function chooseBundledSf2(track: Track, id: BundledSoundfontId): Promise<void> {
   const fileName = BUNDLED_SOUNDFONTS[id].fileName
   try {
     const candidate = { ...track, instrument: { kind: 'sf2' as const, bundledId: id, name: fileName, programIndex: 0 } }
     toast(`正在加载 ${fileName}…`)
     const programs = await audio.loadBundledSf2(candidate)
+    if (id === 'pc98') pc98Available = true
     const percussion = track.type === 'drum' ? programs.findIndex(program => program.bank === 128) : -1
     const programIndex = Math.max(0, percussion)
     checkpoint(); track.instrument = { ...candidate.instrument, programIndex, programName: programs[programIndex]?.name, missing: false }
     applySf2Program(track, programIndex)
     renderAll(); commit(`已加载预制音源 ${fileName}`)
-  } catch (error) { renderAll(); toast(`${fileName} 加载失败：${error instanceof Error ? error.message : '未知错误'}`, true) }
+  } catch (error) {
+    renderAll()
+    const raw = error instanceof Error ? error.message : '未知错误'
+    const message = raw.replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/, '')
+    toast(`${fileName} 加载失败：${message}`, true)
+  }
 }
 function restoreFonts(log?: ExportLog): Promise<void> {
   if (restoringFonts) {
@@ -1261,19 +1696,41 @@ function restoreFonts(log?: ExportLog): Promise<void> {
   return restoringFonts
 }
 async function restoreFontsNow(target: JiProject, log?: ExportLog): Promise<void> {
+  if (target.tracks.some(track => track.instrument.kind === 'sf2' && track.instrument.bundledId === 'pc98')) {
+    pc98Available = await checkPc98Available()
+    if (!pc98Available && target === project && isFreshUnsavedBundledPc98Project(target)) {
+      freshDefaultProjects.delete(target)
+      let melodyIndex = 0
+      for (const track of target.tracks) {
+        applySlimFallbackToTrack(track, track.type === 'drum' ? 0 : melodyIndex++)
+      }
+      store.flushAutosave()
+      renderAll()
+      if (!slimSoundfontNotified) {
+        slimSoundfontNotified = true
+        toast('精简版未内置 PC-98/Touhou 音源，已切换内置乐器；如需使用 SF2，请选“本地 SF2”或放入应用 sound 目录。')
+      }
+      return
+    }
+  }
   const files = new Map<string, { path: string; bytes: Uint8Array }>()
+  let missingOptionalBundled = false
   for (const track of target.tracks) if (track.instrument.kind === 'sf2') {
     if (target !== project) break
     if (audio.hasFont(track.id) && !track.instrument.missing) continue
     try {
       if (track.instrument.bundledId) {
         const programs = await audio.loadBundledSf2(track)
+        if (track.instrument.bundledId === 'pc98') pc98Available = true
         const byName = programs.findIndex(program => program.name === track.instrument.programName)
-        track.instrument.programIndex = byName >= 0 ? byName : clamp(0, track.instrument.programIndex, programs.length - 1)
+        const midiProgram = track.instrument.midiProgram
+        const midiBank = track.type === 'drum' ? 128 : track.instrument.midiBank ?? 0
+        const byPatch = midiProgram === undefined ? -1 : programs.findIndex(program => program.bank === midiBank && program.program === midiProgram)
+        track.instrument.programIndex = byName >= 0 ? byName : byPatch >= 0 ? byPatch : clamp(0, track.instrument.programIndex, programs.length - 1)
         applySf2Program(track, track.instrument.programIndex, false)
         continue
       }
-      if (!window.desktop) continue
+      if (!window.desktop) { track.instrument.missing = true; continue }
       const resolved = await window.desktop.resolveAsset?.({ path: track.instrument.path, name: track.instrument.name, projectPath, kind: 'sf2' })
       const path = resolved?.path ?? track.instrument.path
       if (!path) { track.instrument.missing = true; log?.record('SF2 路径缺失', { track: track.name, instrument: track.instrument }); continue }
@@ -1290,102 +1747,222 @@ async function restoreFontsNow(target: JiProject, log?: ExportLog): Promise<void
       if (byName >= 0) track.instrument.programIndex = byName
       track.instrument.programIndex = clamp(0, track.instrument.programIndex, Math.max(0, programs.length - 1)); applySf2Program(track, track.instrument.programIndex, false)
       log?.record('SF2 已就绪', { track: track.name, programIndex: track.instrument.programIndex, programName: programs[track.instrument.programIndex]?.name })
-    } catch (error) { track.instrument.missing = true; log?.error(`SF2 加载失败：${track.name}`, error) }
+    } catch (error) {
+      track.instrument.missing = true
+      if (track.instrument.bundledId) missingOptionalBundled = true
+      log?.error(`SF2 加载失败：${track.name}`, error)
+    }
   }
   renderAll()
+  if (missingOptionalBundled && !log && target === project) {
+    toast('当前工程引用的预制 SF2 未安装，请通过“本地 SF2”加载或将对应 .sf2 放入应用 sound 目录。', true)
+  }
 }
 async function restoreAudioClips(): Promise<void> {
-  if (!window.desktop) return
+  const target = project, path = projectPath
   let changed = false
-  for (const track of project.tracks) for (const clip of track.audioClips ?? []) {
-    if (audio.hasAudioClip(clip.id)) { clip.missing = false; continue }
-    if (!clip.path) { clip.missing = true; continue }
+  for (const track of target.tracks) for (const clip of track.audioClips ?? []) {
+    if (target !== project) return
+    if (audio.hasAudioClip(clip.id)) {
+      if (clip.missing) { clip.missing = false; changed = true }
+      continue
+    }
     try {
-      const resolved = await window.desktop.resolveAsset?.({ path: clip.path, name: clip.name, projectPath, kind: 'audio' })
-      const file = await window.desktop.readAudio(resolved?.path ?? clip.path); if (!file?.bytes) throw new Error('音频文件为空')
-      clip.path = file.path
-      await audio.loadAudioClip(clip, toBytes(file.bytes)); changed = true
+      const browserFile = browserAudioFiles.get(clip.id)
+      let bytes: Uint8Array
+      if (browserFile) bytes = new Uint8Array(await browserFile.arrayBuffer())
+      else if (window.desktop && clip.path) {
+        const resolved = await window.desktop.resolveAsset?.({ path: clip.path, name: clip.name, projectPath: path, kind: 'audio' })
+        const file = await window.desktop.readAudio(resolved?.path ?? clip.path)
+        if (!file?.bytes) throw new Error('音频文件为空')
+        clip.path = file.path
+        bytes = toBytes(file.bytes)
+      } else { clip.missing = true; continue }
+      if (target !== project) return
+      if (!target.tracks.includes(track) || !track.audioClips.includes(clip)) continue
+      await audio.loadAudioClip(clip, bytes); changed = true
     } catch { clip.missing = true; changed = true }
   }
-  if (changed) renderAll()
+  if (changed && target === project) {
+    project.bars = projectBarsForContent(project)
+    renderAll()
+  }
 }
 
 function renderSettings(): void {
-  $('#settings-snap').value = String(project.snap)
+  const snapSelect = $<HTMLSelectElement>('#snap-select')
+  snapSelect.value = String(project.snap)
+  $('#settings-snap').textContent = snapSelect.selectedOptions[0]?.textContent ?? ''
+  const metronome = $('#piano-metronome')
+  metronome.classList.toggle('active', project.metronome)
+  metronome.setAttribute('aria-pressed', String(project.metronome))
 }
 function openSettings(): void { closePopups(false); renderSettings(); $('#settings-menu').classList.add('open'); $('#piano-overlay').style.visibility = 'visible' }
 function renderGlobalSettings(): void {
-  $('#global-bpm').value = String(project.bpm); $('#global-signature').value = project.signature; $('#global-bars').value = String(project.bars); $('#global-snap').value = String(project.snap)
-  const swingToggle = $('#global-swing') as HTMLInputElement, swingAmount = $('#global-swing-amount') as HTMLInputElement
-  swingToggle.checked = project.swingEnabled; swingAmount.value = String(project.swingAmount); swingAmount.disabled = !project.swingEnabled; $('#global-swing-value').textContent = `${Math.round(project.swingAmount)}%`
-  ;($('#global-metronome') as HTMLInputElement).checked = project.metronome
+  $('#global-bpm').value = String(project.bpm); $('#global-signature').value = project.signature; $('#global-bars').value = String(project.bars)
+  const swingToggle = $('#global-swing') as HTMLInputElement
+  const swingDivision = $('#global-swing-division') as HTMLSelectElement
+  const swingAmount = $('#global-swing-amount') as HTMLInputElement
+  swingToggle.checked = project.swingEnabled
+  swingDivision.value = project.swingDivision === 'sixteenth' ? 'sixteenth' : 'eighth'
+  swingDivision.disabled = !project.swingEnabled
+  swingAmount.value = String(project.swingAmount)
+  swingAmount.disabled = !project.swingEnabled
+  $('#global-swing-value').textContent = `${Math.round(project.swingAmount)}%`
 }
 function openGlobalSettings(): void {
   closePopups(false); renderGlobalSettings(); $('#global-settings-menu').classList.add('open'); $('#global-overlay').classList.add('open')
 }
+function scaleSystemFromForm(): TuningSystem {
+  return $('#scale-system').value as TuningSystem
+}
+
+function defaultTonicHz(tonic: number): number {
+  return Number((LEGACY_C4 * 2 ** (tonic / 12)).toFixed(3))
+}
+
+function renderRegularControls(temperament: RegularTemperament): void {
+  $('#scale-regular-preset').value = temperament.preset
+  $('#scale-generator-fifth').value = String(temperament.fifthCents)
+  $('#scale-generator-third').value = temperament.preset === 'marvel' ? String(temperament.thirdCents) : ''
+  $('#scale-chain-steps').value = String(temperament.steps)
+}
+
+function regularTemperamentFromForm(): RegularTemperament {
+  return sanitizeRegularTemperament({
+    preset: $('#scale-regular-preset').value,
+    fifthCents: Number($('#scale-generator-fifth').value),
+    thirdCents: Number($('#scale-generator-third').value),
+    steps: Number($('#scale-chain-steps').value)
+  })
+}
+
+function updateRegularMapping(): void {
+  const temperament = regularTemperamentFromForm()
+  const isMarvel = temperament.preset === 'marvel'
+  const commas = isMarvel ? '225/224 = 1' : temperament.preset === 'septimal-meantone' ? '81/80 = 1 · 225/224 = 1' : '81/80 = 1'
+  $('#scale-third-row').classList.toggle('hidden', !isMarvel)
+  const primes = regularPrimeCents(temperament)
+  const intervals = ([[3, 2], [5, 4], [7, 4]] as const).map(([numerator, denominator]) => {
+    const cents = temperedRatioCents({ numerator, denominator, direction: 'up' }, primes)
+    return `${numerator}/${denominator} = ${cents.toFixed(5)}¢`
+  })
+  $('#scale-regular-mapping').textContent = [`${isMarvel ? 'Rank-3' : 'Rank-2'} · ${commas}`, intervals.join(' · ')].join('\n')
+}
+
+let scaleTonicHzTouched = false
+
 function renderScaleMenu(): void {
   scalePresetNames = sanitizePitchNames(project.pitchNames)
+  scaleTonicHzTouched = false
   $('#scale-tonic').value = String(project.pitchTonic)
+  const hasKeyboardMap = Boolean(project.keyboardMapping)
+  $('#scale-tonic-hz').value = !hasKeyboardMap && project.referenceHz !== undefined ? String(project.referenceHz) : ''
+  $('#scale-tonic-hz').placeholder = String(hasKeyboardMap ? Number(tuningTonicFrequency(project).toFixed(3)) : defaultTonicHz(project.pitchTonic))
   $('#scale-system').value = project.tuningSystem
-  $('#scale-mode').value = project.pitchMode
+  $('#scale-well-preset').value = project.wellPreset ?? 'werckmeister-iii'
+  renderRegularControls(project.regularTemperament ?? defaultRegularTemperament())
+  const referenceKey = project.keyboardMapping?.referenceKey ?? 69
+  const reference = project.referenceHz ?? project.keyboardMapping?.keyFrequencies?.[referenceKey]
+  $('#scale-reference-label').textContent = referenceKey === 69 ? 'Reference Hz (A4)' : `Reference Hz (MIDI ${referenceKey})`
+  $('#scale-reference-hz').value = reference === undefined ? '' : String(reference)
+  $('#scale-reference-hz').placeholder = String(440 * 2 ** ((referenceKey - 69) / 12))
   $('#scale-edo').value = String(project.tuningEdo)
-  ;($('#scale-harmonize') as HTMLInputElement).checked = project.harmonizeRatiosToEdo
+  $('#scale-quick-edo').value = ''
+  $<HTMLInputElement>('#scale-harmonize').checked = project.harmonizeRatiosToEdo
   $('#scale-interval-list').innerHTML = project.tuningIntervals.map(interval => tuningIntervalMarkup(project.tuningSystem, interval)).join('')
   updateScaleEditor()
 }
 
 function tuningIntervalMarkup(system: TuningSystem, interval?: TuningInterval): string {
-  const nameField = `<div class="tuning-name-field"><input data-part="name" value="${escapeHtml(interval?.name || '')}" maxlength="80" placeholder="音名（可选）" aria-label="自定义音名"><small data-tuning-name>—</small></div>`
-  if (system === 'edo') return `<div class="tuning-interval-row" data-tuning-row>${nameField}<div class="tuning-value-fields"><input data-part="steps" type="number" step="1" value="${interval?.steps ?? 1}"><span>步</span></div><span data-tuning-cents>—</span><button class="tuning-remove" data-action="remove-tuning" title="删除音程">×</button></div>`
-  return `<div class="tuning-interval-row" data-tuning-row>${nameField}<div class="tuning-value-fields"><input data-part="n" type="number" min="1" step="1" value="${interval?.numerator ?? 3}"><span>/</span><input data-part="d" type="number" min="1" step="1" value="${interval?.denominator ?? 2}"></div><span data-tuning-cents>—</span><button class="tuning-remove" data-action="remove-tuning" title="删除音程">×</button></div>`
+  const nameField = '<div class="tuning-name-field"><input data-part="name" value="' + escapeHtml(interval?.name || '') + '" maxlength="80" placeholder="音名（可选）" aria-label="自定义音名"><small data-tuning-name>—</small></div>'
+  const help = ' title="可输入 7/4、386.31c 或 11&#92;19"'
+  let fields: string
+  if (system === 'cents') {
+    const value = interval?.numerator !== undefined ? `${interval.numerator}/${interval.denominator}` : interval?.cents ?? ''
+    fields = '<input data-part="cents" value="' + value + '" placeholder="100, 386.31, 7/4"' + help + ' aria-label="音分或比值">'
+  } else if (interval?.cents !== undefined) fields = '<input data-part="cents" value="' + interval.cents + '"' + help + '><span>¢</span>'
+  else if (interval?.steps !== undefined || (system === 'edo' && interval?.numerator === undefined)) {
+    fields = '<input data-part="steps" value="' + (interval?.steps ?? 1) + '"' + help + '><span>步</span>'
+  } else {
+    fields = '<input data-part="n" value="' + (interval?.numerator ?? 3) + '"' + help + '><span>/</span><input data-part="d" type="number" min="1" step="1" value="' + (interval?.denominator ?? 2) + '">'
+  }
+  return '<div class="tuning-interval-row" data-tuning-row data-degree="' + (interval?.scaleDegree ?? '') + '">' + nameField
+    + '<div class="tuning-value-fields">' + fields + '</div><span data-tuning-cents>—</span><button class="tuning-remove" data-action="remove-tuning" title="删除音程">×</button></div>'
+}
+
+function readTuningRow(row: HTMLElement, system: TuningSystem, edo: number): TuningInterval {
+  const field = (part: string) => row.querySelector<HTMLInputElement>('[data-part="' + part + '"]')?.value
+  const name = field('name'), scaleDegree = Number(row.dataset.degree) || undefined
+  const numerator = field('n')?.trim(), cents = field('cents'), steps = field('steps')
+  const input = numerator !== undefined && /^\d+$/.test(numerator) ? numerator + '/' + field('d') : numerator ?? cents ?? steps ?? ''
+  const interval = parseTuningInterval(input, cents === undefined && (steps !== undefined || system === 'edo') ? edo : undefined, tuningPeriod(project))
+  return { name, scaleDegree, ...(interval ?? { cents: NaN }) }
 }
 
 function updateScaleEditor(): void {
-  const system = $('#scale-system').value as TuningSystem
-  $('#scale-preset-panel').classList.toggle('hidden', system !== 'preset')
-  $('#scale-custom-panel').classList.toggle('hidden', system === 'preset')
-  $('#scale-edo-row').classList.toggle('hidden', system !== 'edo')
-  $('#scale-harmonize-row').classList.toggle('hidden', system !== 'edo')
+  const system = scaleSystemFromForm()
+  const custom = system === 'ratio' || system === 'edo' || system === 'cents'
   const tonic = Number($('#scale-tonic').value)
+  const preservesMapPlaceholder = Boolean(project.keyboardMapping) && system === project.tuningSystem && !scaleTonicHzTouched
+  $('#scale-tonic-hz').placeholder = String(preservesMapPlaceholder ? Number(tuningTonicFrequency(project).toFixed(3)) : defaultTonicHz(tonic))
+  $('#scale-tonic-hz-group').classList.toggle('hidden', system === 'cents')
+  $('#scale-well-panel').classList.toggle('hidden', system !== 'well')
+  $('#scale-regular-panel').classList.toggle('hidden', system !== 'regular')
+  $('#scale-custom-panel').classList.toggle('hidden', !custom)
+  $('#scale-harmonize-row').classList.toggle('hidden', system === 'preset')
+  $('#scale-reference-row').classList.toggle('hidden', system !== 'cents')
+  $('#scale-edo-row').classList.toggle('hidden', system !== 'edo')
   $('#scale-root-name').value = scalePresetNames[0] || ''
-  $('#scale-root-name').placeholder = system === 'preset' ? pitchNameForOffset(tonic, 0, 'chromatic') : customPitchName(tonic, {}, system, Number($('#scale-edo').value) || 12)
-  $('#scale-root-value').textContent = system === 'edo' ? '0 步' : '1/1'
-  if (system === 'preset') {
-    const mode = $('#scale-mode').value, active = new Set(PITCH_MODES[mode] || PITCH_MODES.chromatic)
-    const ratios = generateTwelveToneRatios(mode)
-    $('#scale-preset-list').innerHTML = ratios.map(([numerator, denominator], index) => active.has(index)
-      ? `<div class="tuning-preview-item"><input data-pitch-name="${index}" value="${escapeHtml(scalePresetNames[index] || '')}" placeholder="${pitchNameForOffset(tonic, index, mode)}" maxlength="80" aria-label="${pitchNameForOffset(tonic, index, mode)} 音名"><span>${numerator}/${denominator}</span></div>` : '').join('')
-  } else updateCustomTuningNames()
+  $('#scale-root-name').placeholder = pitchNameForOffset(tonic, 0)
+  $('#scale-root-value').textContent = system === 'edo' ? '0 步' : system === 'cents' ? '0¢' : '1/1'
+  if (system === 'well') {
+    const cents = wellTemperamentCents($('#scale-well-preset').value as WellTemperament)
+    $('#scale-well-list').innerHTML = cents.map((pitch, index) =>
+      `<div class="tuning-preview-item"><output>${pitchNameForOffset(tonic, index)}</output><span>${pitch.toFixed(5)}¢</span></div>`).join('')
+  } else if (system === 'regular') {
+    updateRegularMapping()
+  } else if (custom) {
+    updateCustomTuningNames()
+  }
 }
 
 function updateCustomTuningNames(): void {
-  const system = $('#scale-system').value as TuningSystem, tonic = Number($('#scale-tonic').value)
+  const system = scaleSystemFromForm(), tonic = Number($('#scale-tonic').value)
   const edo = clamp(2, Math.round(Number($('#scale-edo').value) || 12), 9999)
   document.querySelectorAll<HTMLElement>('#scale-interval-list [data-tuning-row]').forEach(row => {
-    let value = NaN
-    if (system === 'ratio') value = Number(row.querySelector<HTMLInputElement>('[data-part="n"]')?.value) / Number(row.querySelector<HTMLInputElement>('[data-part="d"]')?.value)
-    else value = 2 ** (Number(row.querySelector<HTMLInputElement>('[data-part="steps"]')?.value) / edo)
-    const valid = Number.isFinite(value) && value > 1 && value < 2
-    const name = row.querySelector<HTMLInputElement>('[data-part="name"]')?.value
-    const interval = system === 'edo' ? { name, steps: Number(row.querySelector<HTMLInputElement>('[data-part="steps"]')?.value) } : { name, numerator: Number(row.querySelector<HTMLInputElement>('[data-part="n"]')?.value), denominator: Number(row.querySelector<HTMLInputElement>('[data-part="d"]')?.value) }
-    row.querySelector<HTMLElement>('[data-tuning-name]')!.textContent = valid ? customPitchName(tonic, interval, system === 'edo' ? 'edo' : 'ratio', edo) : '无效音程'
+    const interval = readTuningRow(row, system, edo), period = tuningPeriod(project)
+    const value = tuningIntervalRatio(interval, edo, period)
+    const valid = Number.isFinite(value) && value > 0 && (interval.scaleDegree !== undefined || (value > 1 && value < period))
+    row.querySelector<HTMLElement>('[data-tuning-name]')!.textContent = valid ? customPitchName(tonic, interval, system === 'edo' ? 'edo' : 'ratio', edo, period) : '无效音程'
     row.querySelector<HTMLElement>('[data-tuning-cents]')!.textContent = valid ? `${(1200 * Math.log2(value)).toFixed(1)}¢` : '—'
   })
 }
 
 function addTuningInterval(): void {
-  const system = $('#scale-system').value as TuningSystem, list = $('#scale-interval-list')
+  const system = scaleSystemFromForm(), list = $('#scale-interval-list')
   if (list.children.length >= 512) return toast('一个调律表最多包含 512 个音程', true)
   let interval: TuningInterval | undefined
   if (system === 'edo') {
     const edo = clamp(2, Math.round(Number($('#scale-edo').value) || 12), 9999)
-    const used = new Set([...list.querySelectorAll<HTMLInputElement>('[data-part="steps"]')].map(input => Number(input.value)))
+    const used = new Set([...list.querySelectorAll<HTMLElement>('[data-tuning-row]')].map(row => readTuningRow(row, system, edo).steps))
     const steps = Array.from({ length: edo - 1 }, (_unused, index) => index + 1).find(value => !used.has(value))
     if (!steps) return toast('该 EDO 的所有步数都已添加', true)
     interval = { steps }
+  } else if (system === 'cents') {
+    const period = tuningPeriod(project)
+    const cents = [...list.querySelectorAll<HTMLElement>('[data-tuning-row]')].map(row => {
+      const value = tuningIntervalRatio(readTuningRow(row, system, 12), 12, period)
+      return 1200 * Math.log2(value)
+    }).filter(value => Number.isFinite(value) && value > 0).sort((a, b) => a - b)
+    const first = cents[0] ?? 1200 * Math.log2(period)
+    interval = { cents: first > 100 ? 100 : first / 2 }
   } else {
     const defaults: Array<[number, number]> = [[16, 15], [9, 8], [6, 5], [5, 4], [4, 3], [45, 32], [3, 2], [8, 5], [5, 3], [7, 4], [15, 8]]
-    const used = new Set([...list.querySelectorAll<HTMLElement>('[data-tuning-row]')].map(row => `${row.querySelector<HTMLInputElement>('[data-part="n"]')?.value}/${row.querySelector<HTMLInputElement>('[data-part="d"]')?.value}`))
+    const used = new Set([...list.querySelectorAll<HTMLElement>('[data-tuning-row]')].map(row => {
+      const { numerator, denominator } = readTuningRow(row, system, 12)
+      return `${numerator}/${denominator}`
+    }))
     const ratio = defaults.find(([numerator, denominator]) => !used.has(`${numerator}/${denominator}`)) || [3, 2]
     interval = { numerator: ratio[0], denominator: ratio[1] }
   }
@@ -1398,58 +1975,163 @@ function openScaleMenu(): void {
 }
 
 function tuningDefinitionFromForm(): TuningDefinition {
-  const system = $('#scale-system').value as TuningSystem, tonic = Number($('#scale-tonic').value)
-  const mode = $('#scale-mode').value, edo = clamp(2, Math.round(Number($('#scale-edo').value) || 12), 9999)
-  const harmonizeRatiosToEdo = system === 'edo' && ($('#scale-harmonize') as HTMLInputElement).checked
-  const intervals: TuningInterval[] = []
-  document.querySelectorAll<HTMLElement>('#scale-interval-list [data-tuning-row]').forEach(row => {
-    if (system === 'ratio') {
-      const ratio = parseRatio(row.querySelector<HTMLInputElement>('[data-part="n"]')?.value ?? '', row.querySelector<HTMLInputElement>('[data-part="d"]')?.value ?? '', 'up')
-      const value = ratioValue(ratio); if (value <= 1 || value >= 2) throw new Error('自由纯律比例必须大于 1/1 且小于 2/1')
-      intervals.push({ numerator: ratio.numerator, denominator: ratio.denominator, name: row.querySelector<HTMLInputElement>('[data-part="name"]')?.value })
-    } else if (system === 'edo') {
-      const steps = Number(row.querySelector<HTMLInputElement>('[data-part="steps"]')?.value)
-      if (!Number.isInteger(steps) || steps <= 0 || steps >= edo) throw new Error(`EDO 步数必须是 1 到 ${edo - 1} 的整数`)
-      intervals.push({ steps, name: row.querySelector<HTMLInputElement>('[data-part="name"]')?.value })
+  const system = scaleSystemFromForm(), tonic = Number($('#scale-tonic').value)
+  const mode = project.pitchMode || 'chromatic', edo = clamp(2, Math.round(Number($('#scale-edo').value) || 12), 9999)
+  const harmonizeRatiosToEdo = system === 'preset' ? false : $<HTMLInputElement>('#scale-harmonize').checked
+  const usesIntervals = system === 'ratio' || system === 'edo' || system === 'cents'
+  const intervals = usesIntervals ? [...document.querySelectorAll<HTMLElement>('#scale-interval-list [data-tuning-row]')].map(row => readTuningRow(row, system, edo)) : []
+  const settings = sanitizeTuningSettings(project)
+  const jiPreset = system === 'preset' ? project.jiPreset : undefined
+  const wellPreset = $('#scale-well-preset').value as WellTemperament
+  const regularTemperament = regularTemperamentFromForm()
+  if (system === 'regular') {
+    const generators = ['#scale-generator-fifth']
+    if (regularTemperament.preset === 'marvel') generators.push('#scale-generator-third')
+    const validGenerators = generators.every(id => {
+      const value = Number($(id).value)
+      return value > 0 && value < 1200
+    })
+    const steps = $('#scale-chain-steps')
+    if (!validGenerators || !steps.value || !steps.checkValidity()) {
+      throw new Error('生成元须大于 0¢ 并小于 1200¢，链长度须为 2–128 的整数')
     }
+  }
+  if (system === 'cents') {
+    const input = $('#scale-reference-hz')
+    const referenceHz = Number(input.value || input.placeholder)
+    if (!input.checkValidity() || !(referenceHz > 0)) throw new Error('参考频率须大于 0 Hz')
+    const existing = settings.keyboardMapping
+    const oldReference = settings.referenceHz ?? existing?.keyFrequencies?.[existing.referenceKey] ?? undefined
+    const usesNewReference = (input.value ? referenceHz : undefined) !== oldReference
+    const exactTable = existing?.keyFrequencies
+    const period = tuningPeriod(project)
+    const replacesExactTable = exactTable && (intervals.length !== project.tuningIntervals.length || intervals.some((interval, index) =>
+      tuningIntervalRatio(interval, edo, period) !== tuningIntervalRatio(project.tuningIntervals[index], project.tuningEdo, period)))
+    if (project.tuningSystem !== 'cents' || usesNewReference || replacesExactTable) {
+      const mapping = existing ?? { firstKey: 0, lastKey: 127, middleKey: 60 + tonic, referenceKey: 69, periodDegree: 0, degrees: [] }
+      if (exactTable) {
+        const old = exactTable[mapping.referenceKey]!
+        mapping.keyFrequencies = intervals.length ? undefined : exactTable.map(hz => hz === null ? null : hz * referenceHz / old)
+      }
+      settings.referenceHz = referenceHz
+      settings.keyboardMapping = mapping
+    }
+  } else {
+    if (system !== project.tuningSystem) {
+      delete settings.referenceHz
+      delete settings.keyboardMapping
+    }
+    const rawTonicHz = $('#scale-tonic-hz').value.trim()
+    if (rawTonicHz) {
+      const tonicHz = Number(rawTonicHz)
+      if (!Number.isFinite(tonicHz) || tonicHz < 8 || tonicHz > 24000) throw new Error('主音频率须在 8–24000 Hz 之间')
+      settings.referenceHz = tonicHz
+      if (scaleTonicHzTouched) delete settings.keyboardMapping
+    } else if (scaleTonicHzTouched || !settings.keyboardMapping) {
+      delete settings.referenceHz
+      if (scaleTonicHzTouched) delete settings.keyboardMapping
+    }
+  }
+  if (system === 'well' || system === 'regular') {
+    delete settings.periodRatio
+    delete settings.periodCents
+  }
+  const samePreset = system === project.tuningSystem
+    && (system !== 'well' || wellPreset === project.wellPreset)
+    && (system !== 'regular' || regularTemperament.preset === project.regularTemperament?.preset)
+  return normalizeTuningDefinition({
+    ...settings, version: 1, name: samePreset ? project.tuningName : undefined, tonic, system, mode, edo,
+    harmonizeRatiosToEdo, intervals, pitchNames: scalePresetNames, jiPreset,
+    wellPreset, regularTemperament, pitchRatios: system === 'preset' && !jiPreset ? project.pitchRatios : undefined
   })
-  const normalized = sanitizeTuningIntervals(intervals, system, edo)
-  if (normalized.length !== intervals.length) throw new Error('调律表中存在重复音程')
-  return normalizeTuningDefinition({ version: 1, tonic, system, mode, edo, harmonizeRatiosToEdo, intervals: normalized, pitchNames: scalePresetNames })
+}
+
+function commitTuningChange(message?: string): void {
+  renderAll()
+  commit(message)
+  if ($('#overview-play').classList.contains('playing')) void playFromCurrentPosition()
 }
 
 function applyScaleForm(): void {
-  try { const definition = tuningDefinitionFromForm(); checkpoint(); applyTuningDefinition(project, definition); closePopups(); renderAll(); commit('调律表已应用') }
+  try { const definition = tuningDefinitionFromForm(); checkpoint(); applyTuningDefinition(project, definition); closePopups(); commitTuningChange('调律表已应用') }
   catch (error) { toast(error instanceof Error ? error.message : '调律表无效', true) }
 }
 
+type TuningFileFormat = 'jituning' | 'scl' | 'kbm' | 'tun'
+
 async function exportTuning(): Promise<void> {
   try {
-    const definition = tuningDefinitionFromForm(), systemName = definition.system === 'preset' ? definition.mode : definition.system === 'ratio' ? '纯律' : `${definition.edo}EDO`
-    const text = JSON.stringify({ ...definition, name: `${pitchNameForOffset(definition.tonic, 0)} ${systemName}` }, null, 2)
-    if (window.desktop) { const result = await window.desktop.saveTuning({ name: systemName, text }); if (!result) return }
-    else download(new TextEncoder().encode(text), `${systemName}.jituning`, 'application/json')
+    const definition = tuningDefinitionFromForm()
+    const systemNames: Record<TuningSystem, string> = {
+      preset: definition.jiPreset ? JI_PRESET_NAMES[definition.jiPreset] : 'Custom JI',
+      ratio: 'Custom JI',
+      well: WELL_TEMPERAMENT_NAMES[definition.wellPreset ?? 'werckmeister-iii'],
+      regular: REGULAR_TEMPERAMENT_NAMES[definition.regularTemperament?.preset ?? 'quarter-comma'],
+      edo: definition.edo + '-EDO',
+      cents: 'Free Cents'
+    }
+    const systemName = systemNames[definition.system]
+    const name = definition.name || systemName
+    const format = ($('#scale-export-format') as HTMLSelectElement).value as TuningFileFormat
+    const tuning = tuningDefinitionSource(definition, definition.pitchRatios ?? project.pitchRatios)
+    const text = format === 'scl' ? exportScl(tuning, name) : format === 'kbm' ? exportKbm(tuning)
+      : format === 'tun' ? exportTun(tuning, name)
+        : JSON.stringify({ ...definition, name: definition.name || pitchNameForOffset(definition.tonic, 0) + ' ' + systemName }, null, 2)
+    if (window.desktop) {
+      const result = await window.desktop.saveTuning({ name, format, text })
+      if (!result) return
+    } else {
+      downloadBlob(new Blob([text], { type: format === 'jituning' ? 'application/json' : 'text/plain' }), name + '.' + format)
+    }
     toast('调律表已导出')
   } catch (error) { toast(error instanceof Error ? error.message : '调律表无效', true) }
 }
 
+async function pickBrowserFiles(accept: string, multiple = false): Promise<File[]> {
+  const input = $('#fallback-file') as HTMLInputElement
+  input.accept = accept
+  input.multiple = multiple
+  input.value = ''
+  try {
+    return await new Promise<File[]>(resolve => {
+      input.onchange = () => resolve(Array.from(input.files ?? []))
+      input.oncancel = () => resolve([])
+      input.click()
+    })
+  } finally {
+    input.onchange = null
+    input.oncancel = null
+    input.multiple = false
+  }
+}
+
 async function importTuning(): Promise<void> {
   try {
-    let text = ''
-    if (window.desktop) { const file = await window.desktop.openTuning(); if (!file?.text) return; text = file.text }
-    else {
-      const input = $('#fallback-file') as HTMLInputElement; input.accept = '.jituning,.json'; input.value = ''
-      const file = await new Promise<File | null>(resolve => { input.onchange = () => resolve(input.files?.[0] ?? null); input.click() }); if (!file) return; text = await file.text()
+    let files: Array<{ name: string; text: string }>
+    if (window.desktop) {
+      const file = await window.desktop.openTuning()
+      if (!file) return
+      files = [file, ...(file.companions ?? [])].map(item => ({ name: item.name ?? item.path, text: item.text ?? '' }))
+    } else {
+      const picked = await pickBrowserFiles('.jituning,.json,.scl,.kbm,.tun', true)
+      files = await Promise.all(picked.map(async file => ({ name: file.name, text: await file.text() })))
     }
-    const definition = normalizeTuningDefinition(JSON.parse(text))
-    checkpoint(); applyTuningDefinition(project, definition); renderScaleMenu(); renderAll(); commit(`已导入调律表${definition.name ? `：${definition.name}` : ''}`)
-  } catch (error) { toast(`调律表导入失败：${error instanceof Error ? error.message : '文件无效'}`, true) }
+    if (!files.length) return
+    const scl = files.find(file => /\.scl$/i.test(file.name)), kbm = files.find(file => /\.kbm$/i.test(file.name))
+    if (files.length > 1 && (files.length !== 2 || !scl || !kbm)) throw new Error('请选择一个调律文件，或同时选择一组 SCL 和 KBM')
+    const [file] = files
+    let definition = scl ? parseScl(scl.text) : kbm ? tuningDefinitionFromForm()
+      : /\.tun$/i.test(file.name) ? parseTun(file.text) : normalizeTuningDefinition(JSON.parse(file.text))
+    if (kbm) definition = normalizeTuningDefinition({ ...definition, ...parseKbm(kbm.text) })
+    checkpoint(); applyTuningDefinition(project, definition); renderScaleMenu(); commitTuningChange('已导入调律表' + (definition.name ? '：' + definition.name : ''))
+  } catch (error) { toast('调律表导入失败：' + (error instanceof Error ? error.message : '文件无效'), true) }
 }
 
 function setDefaultTuning(): void {
   try {
-    const definition = tuningDefinitionFromForm(); localStorage.setItem(DEFAULT_TUNING_KEY, JSON.stringify(definition))
-    checkpoint(); applyTuningDefinition(project, definition); renderAll(); commit('已应用并设为新工程默认调律表')
+    const definition = tuningDefinitionFromForm()
+    checkpoint(); applyTuningDefinition(project, definition); commitTuningChange()
+    if (store.writeSetting(DEFAULT_TUNING_KEY, JSON.stringify(definition))) toast('已应用并设为新工程默认调律表')
   } catch (error) { toast(error instanceof Error ? error.message : '调律表无效', true) }
 }
 
@@ -1458,7 +2140,7 @@ async function saveProject(): Promise<void> {
     project.name = $('#project-name').value.trim() || '未命名工程'
     if (window.desktop) { const result = await window.desktop.saveProject({ path: projectPath, name: project.name, text: serialize() }); if (!result) return; projectPath = result.path }
     else { const blob = new Blob([serialize()], { type: 'application/json' }), url = URL.createObjectURL(blob), link = document.createElement('a'); link.href = url; link.download = `${project.name}.jidaw`; link.click(); URL.revokeObjectURL(url) }
-    dirty = false; document.title = `${project.name} — 纯律和音图 DAW`; toast('工程已保存')
+    store.dirty = false; document.title = `${project.name} — 纯律和音图 DAW`; toast('工程已保存')
   } catch (error) { toast(error instanceof Error ? error.message : '保存失败', true) }
 }
 async function openProject(): Promise<void> {
@@ -1469,58 +2151,65 @@ async function openProject(): Promise<void> {
       const input = $('#fallback-file') as HTMLInputElement; input.accept = '.jidaw,.json'; input.value = ''
       const file = await new Promise<File | null>(resolve => { input.onchange = () => resolve(input.files?.[0] ?? null); input.click() }); if (!file) return; text = await file.text()
     }
-    audio.stop(); project = sanitizeProject(JSON.parse(text)); projectPath = path; activeTrackId = project.tracks[0].id; selectOnly(null); currentBeat = 0; history.length = 0; future.length = 0; dirty = false
+    const opened = deserializeProject(text)
+    for (const track of opened.tracks) {
+      if (track.instrument.kind === 'sf2') track.instrument.missing = true
+      for (const clip of track.audioClips) clip.missing = true
+    }
+    audio.stop(); replaceProject(opened); projectPath = path; activeTrackId = project.tracks[0].id; selectOnly(null); currentBeat = 0
     renderAll(); await Promise.all([restoreFonts(), restoreAudioClips()]); document.title = `${project.name} — 纯律和音图 DAW`; toast('工程已打开')
   } catch (error) { toast(`打开失败：${error instanceof Error ? error.message : '文件无效'}`, true) }
 }
 
-async function importMidi(): Promise<void> {
+async function importScore(): Promise<void> {
   try {
-    if (dirty && !await confirmAction('导入 MIDI', '导入 MIDI 将替换当前工程。')) return
-    let bytes: Uint8Array | null = null, fileName = 'MIDI 工程'
+    if (store.dirty && !await confirmAction('导入乐谱', '导入乐谱将替换当前工程。')) return
+    let bytes: Uint8Array, fileName: string
     if (window.desktop) {
-      const file = await window.desktop.openMidi(); if (!file?.bytes) return
-      bytes = toBytes(file.bytes); fileName = file.name || fileName
+      const file = await window.desktop.openMidi()
+      if (!file?.bytes) return
+      bytes = toBytes(file.bytes); fileName = file.name || file.path
     } else {
-      const input = $('#fallback-file') as HTMLInputElement; input.accept = '.mid,.midi,audio/midi'; input.value = ''
-      const file = await new Promise<File | null>(resolve => { input.onchange = () => resolve(input.files?.[0] ?? null); input.click() }); if (!file) return
+      const [file] = await pickBrowserFiles('.mid,.midi,.musicxml,.xml,audio/midi,application/vnd.recordare.musicxml+xml')
+      if (!file) return
       bytes = new Uint8Array(await file.arrayBuffer()); fileName = file.name
     }
-    const currentTuning: TuningDefinition = { version: 1, tonic: project.pitchTonic, system: project.tuningSystem, mode: project.pitchMode, edo: project.tuningEdo, harmonizeRatiosToEdo: project.harmonizeRatiosToEdo, intervals: project.tuningIntervals.map(interval => ({ ...interval })), pitchNames: project.pitchNames }
-    const midi = parseMidi(bytes), importedTracks: Track[] = []
-    midi.tracks.forEach((source, sourceIndex) => {
-      const channels = new Map<number, typeof source.notes>()
-      for (const note of source.notes) { const notes = channels.get(note.channel) ?? []; notes.push(note); channels.set(note.channel, notes) }
-      for (const [channel, notes] of channels) {
-        const baseName = source.name || `轨道 ${sourceIndex + 1}`
-        const track = channel === 9
-          ? makeDrumTrack(importedTracks.length, channels.size > 1 ? `${baseName} · 鼓组` : baseName)
-          : makeTrack(importedTracks.length, channels.size > 1 ? `${baseName} · Ch ${channel + 1}` : baseName)
-        if (channel !== 9) { track.instrument.programIndex = notes[0]?.program ?? 0; delete track.instrument.programName }
-        track.notes = notes.map(note => {
-          const voice = channel === 9 ? midiDrumVoice(note.pitch) : null
-          return {
-            id: uid('note'), trackId: track.id, beat: note.tick / midi.division,
-            duration: Math.max(MIN_NOTE_DURATION, note.durationTicks / midi.division),
-            frequency: voice ? 440 * 2 ** ((voice.midi - 69) / 12) : tunedFrequencyForMidiPitch(note.pitch + note.bendSemitones, project),
-            velocity: Math.max(.01, note.velocity / 127), drumId: voice?.id
-          }
-        })
-        importedTracks.push(track)
-      }
-    })
-    if (!importedTracks.length) throw new Error('MIDI 文件中没有可导入的音符')
+    const xml = /\.(musicxml|xml)$/i.test(fileName)
+    const score = xml ? parseMusicXml(decodeMusicXml(bytes)) : null
+    const midi = score ? null : parseMidi(bytes)
+    const tracks = score?.tracks ?? midiImportTracks(midi!)
+    if (!tracks.length) throw new Error('文件中没有可导入的轨道')
+    const imported = makeProject()
+    const tuning = projectTuningDefinition(project)
+    applyTuningDefinition(imported, { ...tuning, harmonizeRatiosToEdo: false })
+    imported.name = score?.name || fileName.replace(/\.(mid|midi|musicxml|xml)$/i, '') || '乐谱工程'
+    imported.bpm = score?.bpm ?? midi!.bpm
+    imported.signature = sanitizeSignature(score?.signature ?? midi?.signature)
+    imported.tracks = tracks
+    imported.bars = projectBarsForContent(imported, score?.bars ?? 0)
     checkpoint()
-    const imported = makeProject(), supportedSignatures = ['4/4', '3/4', '5/4', '6/8', '7/8']
-    applyTuningDefinition(imported, currentTuning)
-    imported.name = fileName.replace(/\.(mid|midi)$/i, '') || 'MIDI 工程'; imported.bpm = midi.bpm
-    imported.signature = midi.signature && supportedSignatures.includes(midi.signature) ? midi.signature : '4/4'; imported.tracks = importedTracks
-    const [top, bottom] = imported.signature.split('/').map(Number), barLength = top * 4 / bottom
-    const endBeat = Math.max(...importedTracks.flatMap(track => track.notes.map(note => note.beat + note.duration)))
-    imported.bars = clamp(4, Math.ceil(endBeat / barLength), 256)
-    audio.stop(); project = imported; projectPath = undefined; activeTrackId = project.tracks[0].id; selectOnly(null); currentBeat = 0; currentNoteDuration = 1
-    renderAll(); await restoreFonts(); commit(`已导入 ${importedTracks.length} 条 MIDI 轨道`)
-  } catch (error) { toast(`MIDI 导入失败：${error instanceof Error ? error.message : '文件无效'}`, true) }
+    audio.stop(); replaceProject(imported, true); projectPath = undefined; activeTrackId = project.tracks[0].id; selectOnly(null); currentBeat = 0; currentNoteDuration = 1
+    renderAll(); commit('已导入 ' + tracks.length + ' 条 ' + (xml ? 'MusicXML' : 'MIDI') + ' 轨道'); await restoreFonts()
+  } catch (error) { toast('乐谱导入失败：' + (error instanceof Error ? error.message : '文件无效'), true) }
+}
+
+function decodeMusicXml(bytes: Uint8Array): string {
+  if ((bytes[0] === 0xff && bytes[1] === 0xfe) || (bytes[0] === 0x3c && bytes[1] === 0)) return new TextDecoder('utf-16le').decode(bytes)
+  if ((bytes[0] === 0xfe && bytes[1] === 0xff) || (bytes[0] === 0 && bytes[1] === 0x3c)) return new TextDecoder('utf-16be').decode(bytes)
+  return new TextDecoder().decode(bytes)
+}
+
+async function exportMusicXmlFile(): Promise<void> {
+  try {
+    const name = project.name || '未命名工程', text = exportMusicXml(projectForScoreExport())
+    if (window.desktop?.saveMusicXml) {
+      const result = await window.desktop.saveMusicXml({ name, text })
+      if (!result) return
+    } else {
+      downloadBlob(new Blob([text], { type: 'application/vnd.recordare.musicxml+xml' }), name + '.musicxml')
+    }
+    toast('MusicXML 已导出')
+  } catch (error) { toast('MusicXML 导出失败：' + (error instanceof Error ? error.message : '未知错误'), true) }
 }
 
 function trackCodeDialog(): HTMLDialogElement { return $('#track-code-dialog') as HTMLDialogElement }
@@ -1555,11 +2244,14 @@ function projectFromTrackCode(payload: TrackCodePayload): JiProject {
     notes: source.notes, annotations: source.annotations || [], audioClips: []
   }
   return sanitizeProject({
-    ...base, name: source.name || '轨道码', bpm: context.bpm, signature: context.signature,
-    snap: context.snap, bars: context.bars, swingEnabled: context.swingEnabled, swingAmount: context.swingAmount, pitchRatios: context.pitchRatios,
+    ...base, ...sanitizeTuningSettings(context), jiPreset: context.jiPreset, name: source.name || '轨道码', bpm: context.bpm, signature: context.signature,
+    snap: context.snap, bars: context.bars, swingEnabled: context.swingEnabled, swingAmount: context.swingAmount,
+    ...(context.swingDivision === 'sixteenth' ? { swingDivision: 'sixteenth' as const } : {}), pitchRatios: context.pitchRatios,
     pitchMode: context.pitchMode, pitchTonic: context.pitchTonic, tuningSystem: context.tuningSystem,
     tuningEdo: context.tuningEdo, harmonizeRatiosToEdo: context.harmonizeRatiosToEdo,
-    tuningIntervals: context.tuningIntervals, pitchNames: context.pitchNames, tracks: [rawTrack]
+    tuningIntervals: context.tuningIntervals, pitchNames: context.pitchNames,
+    ...(context.scaleDefinitions !== undefined ? { scaleDefinitions: context.scaleDefinitions } : {}),
+    tracks: [rawTrack]
   })
 }
 
@@ -1568,13 +2260,10 @@ async function importTrackCode(): Promise<void> {
   if (!code) return toast('请粘贴轨道码', true)
   try {
     const payload = await decodeTrackCode(code)
-    if (dirty && !await confirmAction('导入轨道码', '导入轨道码将替换当前工程。')) return
-    audio.stop(); project = projectFromTrackCode(payload)
-    const [top, bottom] = project.signature.split('/').map(Number), barLength = top * 4 / bottom
-    const endBeat = Math.max(0, ...project.tracks[0].notes.map(note => note.beat + note.duration))
-    project.bars = clamp(4, Math.max(project.bars, Math.ceil(endBeat / barLength)), 256)
+    if (store.dirty && !await confirmAction('导入轨道码', '导入轨道码将替换当前工程。')) return
+    audio.stop(); replaceProject(projectFromTrackCode(payload))
     projectPath = undefined; activeTrackId = project.tracks[0].id; selectOnly(null); currentBeat = 0; currentNoteDuration = 1
-    history.length = 0; future.length = 0; trackCodeDialog().close(); renderAll(); void restoreFonts(); commit('轨道码已导入')
+    trackCodeDialog().close(); renderAll(); void restoreFonts(); commit('轨道码已导入')
   } catch (error) { toast(`轨道码导入失败：${error instanceof Error ? error.message : '内容无效'}`, true) }
 }
 
@@ -1599,6 +2288,23 @@ function confirmAction(title: string, message: string): Promise<boolean> {
   })
 }
 
+let cancelPointerGesture: (() => void) | undefined
+function trackPointerGesture(start: PointerEvent, move: (event: PointerEvent) => void, up: (event: PointerEvent) => void, onCancel: () => void): void {
+  cancelPointerGesture?.()
+  const controller = new AbortController()
+  const options = { signal: controller.signal }
+  const cleanup = () => { controller.abort(); cancelPointerGesture = undefined }
+  const cancel = () => { cleanup(); onCancel() }
+  cancelPointerGesture = cancel
+  document.addEventListener('pointermove', event => { if (event.pointerId === start.pointerId) move(event) }, options)
+  document.addEventListener('pointerup', event => {
+    if (event.pointerId !== start.pointerId) return
+    cleanup(); up(event)
+  }, options)
+  document.addEventListener('pointercancel', event => { if (event.pointerId === start.pointerId) cancel() }, options)
+  window.addEventListener('blur', cancel, options)
+}
+
 // 多轨入口交互
 trackRows.addEventListener('click', async event => {
   const target = event.target as HTMLElement, row = target.closest<HTMLElement>('[data-track-id]'); if (!row) return
@@ -1611,9 +2317,9 @@ trackRows.addEventListener('click', async event => {
   if (action === 'remove') {
     if (project.tracks.length === 1) return toast('至少保留一条轨道', true)
     if ((track.notes.length || track.audioClips.length) && !await confirmAction('删除轨道', `“${track.name}”中的内容也会删除。`)) return
-    checkpoint(); project.tracks = project.tracks.filter(item => item.id !== track.id); activeTrackId = project.tracks[0].id; renderAll(); commit(); return
+    checkpoint(); project.tracks = project.tracks.filter(item => item.id !== track.id); activeTrackId = project.tracks[0].id; audio.retainAudioClips([...project.tracks, ...importingAudioTracks]); renderAll(); commit(); return
   }
-  renderOverview()
+  renderOverview(); aiDrawer?.refreshContext()
 })
 trackRows.addEventListener('pointerdown', event => {
   const target = event.target as HTMLElement, action = target.closest<HTMLElement>('[data-action]')?.dataset.action
@@ -1622,29 +2328,33 @@ trackRows.addEventListener('pointerdown', event => {
   const row = target.closest<HTMLElement>('[data-track-id]'), track = project.tracks.find(item => item.id === row?.dataset.trackId); if (!track) return
   event.preventDefault(); event.stopPropagation(); const startY = event.clientY, startHeight = track.height; let moved = false
   const move = (moveEvent: PointerEvent) => {
-    if (!moved && Math.abs(moveEvent.clientY - startY) > 2) { checkpoint(); moved = true }
+    if (!moved) {
+      if (Math.abs(moveEvent.clientY - startY) <= 2) return
+      checkpoint(); moved = true
+    }
     track.height = clamp(56, startHeight + moveEvent.clientY - startY, 280); renderOverview()
   }
-  const up = () => { document.removeEventListener('pointermove', move); document.removeEventListener('pointerup', up); if (moved) commit() }
-  document.addEventListener('pointermove', move); document.addEventListener('pointerup', up, { once: true })
+  const finish = () => { if (moved) commit() }
+  trackPointerGesture(event, move, finish, finish)
 })
 trackRows.addEventListener('keydown', event => {
   if ((event.target as HTMLElement).matches('[data-action="volume"]') && ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End', 'PageUp', 'PageDown'].includes(event.key)) checkpoint()
 })
 trackRows.addEventListener('input', event => {
   const input = event.target as HTMLInputElement, row = input.closest<HTMLElement>('[data-track-id]'), track = project.tracks.find(item => item.id === row?.dataset.trackId); if (!track) return
-  if (input.dataset.action === 'volume') { track.volume = Number(input.value); audio.syncTracks(project.tracks); commit() }
+  if (input.dataset.action === 'volume') { track.volume = Number(input.value); audio.syncTracks(project.tracks, project.bpm, masterSettings(project)); commit() }
 })
 trackRows.addEventListener('change', async event => {
   const input = event.target as HTMLInputElement | HTMLSelectElement, row = input.closest<HTMLElement>('[data-track-id]'), track = project.tracks.find(item => item.id === row?.dataset.trackId); if (!track) return
-  if (input.dataset.action === 'name') { checkpoint(); track.name = input.value.trim() || track.name; commit(); renderOverview(); return }
+  if (input.dataset.action === 'name') { checkpoint(); track.name = input.value.trim() || track.name; commit(); renderOverview(); aiDrawer?.refreshContext(); return }
   if (input.dataset.action !== 'instrument') return
   activeTrackId = track.id
   if (input.value.startsWith('bundled:')) { const id = input.value.slice(8) as BundledSoundfontId; if (Object.hasOwn(BUNDLED_SOUNDFONTS, id)) await chooseBundledSf2(track, id); return }
   if (track.type === 'drum' && DRUM_KITS.some(kit => kit.id === input.value)) {
     const kit = drumKit(input.value)
-    checkpoint(); track.instrument = { kind: 'synth', synthId: kit.id, name: kit.name, programIndex: 0 }
-    for (const note of track.notes) { const voice = drumVoiceFromMidi(drumVoice(note.drumId).midi); note.drumId = voice.id; note.frequency = 440 * 2 ** ((voice.midi - 69) / 12) }
+    checkpoint()
+    for (const note of track.notes) note.drumId = drumVoiceFromMidi(drumVoiceForNote(track, note).midi).id
+    track.instrument = { kind: 'synth', synthId: kit.id, name: kit.name, programIndex: 0 }
     renderAll(); commit(`已切换为${kit.name}`); return
   }
   if (input.value === 'sf2-import') { await chooseSf2(track); renderOverview(); return }
@@ -1678,17 +2388,17 @@ overviewLanes.addEventListener('click', event => {
     const id = noteElement.dataset.noteId
     if (selectedNoteIds.has(id)) selectedNoteIds.delete(id); else selectedNoteIds.add(id)
     selectedNoteId = [...selectedNoteIds].at(-1) ?? null
-    renderOverview(); return
+    renderOverview(); aiDrawer?.refreshContext(); return
   }
   openPiano(trackId, noteElement?.dataset.noteId)
 })
-overviewScroll.addEventListener('scroll', () => { trackRows.scrollTop = overviewScroll.scrollTop })
+overviewScroll.addEventListener('scroll', () => { trackRows.scrollTop = overviewScroll.scrollTop; renderOverviewRuler() })
 overviewRuler.addEventListener('pointerdown', event => {
   event.preventDefault(); event.stopPropagation(); const rect = overviewScroll.getBoundingClientRect()
-  seekToBeat((event.clientX - rect.left + overviewScroll.scrollLeft) / 44)
+  seekToBeat((event.clientX - rect.left + overviewScroll.scrollLeft) / OVERVIEW_BEAT_WIDTH)
 })
-$('#add-track').addEventListener('click', () => { checkpoint(); const track = makeTrack(project.tracks.length); project.tracks.push(track); activeTrackId = track.id; renderAll(); commit(); void restoreFonts() })
-$('#add-drum-track').addEventListener('click', () => { checkpoint(); const track = makeDrumTrack(project.tracks.length); project.tracks.push(track); activeTrackId = track.id; renderAll(); commit('已建立 PC-98 鼓轨'); void restoreFonts() })
+$('#add-track').addEventListener('click', async () => { const hasPc98 = await ensurePc98Available(); checkpoint(); const track = makeTrack(project.tracks.length); if (!hasPc98) applySlimFallbackToTrack(track, 0); project.tracks.push(track); activeTrackId = track.id; renderAll(); commit(); void restoreFonts() })
+$('#add-drum-track').addEventListener('click', async () => { const hasPc98 = await ensurePc98Available(); checkpoint(); const track = makeDrumTrack(project.tracks.length); if (!hasPc98) applySlimFallbackToTrack(track, 0); project.tracks.push(track); activeTrackId = track.id; renderAll(); commit(hasPc98 ? '已建立 PC-98 鼓轨' : '已建立内置鼓轨'); void restoreFonts() })
 $('#import-audio-track').addEventListener('click', importAudioTrack)
 
 function makeDrumNote(track: Track, drumId: unknown, beat: number, velocity = .86): JiNote {
@@ -1721,6 +2431,7 @@ function handleDrumPad(event: PointerEvent): boolean {
 // 钢琴窗：点击添加、拖动编辑、拖动空白平移、滚轮缩放
 pianoCanvas.addEventListener('pointerdown', event => {
   if (event.button !== 0) return
+  cancelPointerGesture?.()
   const annotationElement = (event.target as HTMLElement).closest<HTMLElement>('[data-annotation-id]')
   const noteElement = (event.target as HTMLElement).closest<SVGGElement>('[data-note-id]')
   if (annotationElement) {
@@ -1738,17 +2449,79 @@ pianoCanvas.addEventListener('pointerdown', event => {
     const move = (moveEvent: PointerEvent) => {
       const dx = moveEvent.clientX - startX, dy = moveEvent.clientY - startY
       if (Math.abs(dx) + Math.abs(dy) > 4) panning = true
-      if (panning) { pianoCanvas.classList.add('panning'); view.offsetX = originalX + dx; view.offsetY = originalY + dy; renderPiano() }
+      if (panning) { pianoCanvas.classList.add('panning'); view.offsetX = originalX + dx; view.offsetY = originalY + dy; pianoFrameRender() }
     }
     const up = (upEvent: PointerEvent) => {
-      document.removeEventListener('pointermove', move); document.removeEventListener('pointerup', up); pianoCanvas.classList.remove('panning')
+      pianoCanvas.classList.remove('panning')
       if (!panning) openInlineAnnotationEditor(null, upEvent.clientX, upEvent.clientY)
     }
-    document.addEventListener('pointermove', move); document.addEventListener('pointerup', up, { once: true })
+    trackPointerGesture(event, move, up, () => pianoCanvas.classList.remove('panning'))
     return
   }
   if (activeTrack().type === 'drum' && handleDrumPad(event)) return
+  const defineLabel = !editingScaleId ? (event.target as HTMLElement).closest<SVGElement>('.scale-define-label[data-define-id]') : null
+  if (defineLabel?.dataset.defineId && effectiveTool() !== 'define' && effectiveTool() !== 'text') {
+    event.preventDefault(); event.stopPropagation()
+    const id = defineLabel.dataset.defineId
+    if (effectiveTool() === 'select') {
+      if (selectedScaleIds.has(id)) selectedScaleIds.delete(id); else selectedScaleIds.add(id)
+      renderPiano(); return
+    }
+    if (!selectedScaleIds.has(id)) selectScaleOnly(id)
+    renderPiano()
+    const { barLength } = meter(project.signature)
+    const movingDefs = effectiveScaleDefinitions(project).filter(item => selectedScaleIds.has(item.id))
+    const originalBars = new Map(movingDefs.map(item => [item.id, item.bar]))
+    const startX = event.clientX
+    let moved = false, saved = false
+    const move = (moveEvent: PointerEvent) => {
+      const dx = moveEvent.clientX - startX
+      if (Math.abs(dx) > 5) moved = true
+      if (!moved) return
+      const barDelta = Math.round((dx / (48 * view.scale)) / barLength)
+      const minOriginal = Math.min(...originalBars.values())
+      const clampedDelta = Math.max(1 - minOriginal, barDelta)
+      if (!saved && clampedDelta !== 0) { checkpoint(); saved = true }
+      if (!saved) return
+      for (const item of movingDefs) item.bar = originalBars.get(item.id)! + clampedDelta
+      pianoFrameRender()
+    }
+    const up = () => {
+      if (!saved) return
+      const movedIds = new Set(movingDefs.map(item => item.id))
+      const occupiedBars = new Set(movingDefs.map(item => item.bar))
+      project.scaleDefinitions = (project.scaleDefinitions ?? [])
+        .filter(item => movedIds.has(item.id) || !occupiedBars.has(item.bar))
+        .sort((a, b) => a.bar - b.bar)
+      const maxBar = Math.max(...movingDefs.map(item => item.bar))
+      if (maxBar > project.bars) project.bars = maxBar
+      renderAll(); commit()
+    }
+    trackPointerGesture(event, move, up, () => { if (saved) { renderAll(); commit() } })
+    return
+  }
   if (effectiveTool() === 'text') { event.preventDefault(); event.stopPropagation(); openInlineAnnotationEditor(null, event.clientX, event.clientY); return }
+  if (effectiveTool() === 'define') {
+    event.preventDefault(); event.stopPropagation()
+    const defineElement = (event.target as HTMLElement).closest<SVGElement>('[data-define-id]')
+    const startX = event.clientX, startY = event.clientY, originalX = view.offsetX, originalY = view.offsetY
+    let panning = false
+    const move = (moveEvent: PointerEvent) => {
+      const dx = moveEvent.clientX - startX, dy = moveEvent.clientY - startY
+      if (Math.abs(dx) + Math.abs(dy) > 4) panning = true
+      if (panning) { pianoCanvas.classList.add('panning'); view.offsetX = originalX + dx; view.offsetY = originalY + dy; pianoFrameRender() }
+    }
+    const up = (upEvent: PointerEvent) => {
+      pianoCanvas.classList.remove('panning')
+      if (panning) return
+      if (defineElement?.dataset.defineId) { openScaleEditor(defineElement.dataset.defineId); return }
+      const { barLength } = meter(project.signature)
+      const clickedBar = Math.max(1, Math.floor(worldBeat(upEvent.clientX) / barLength) + 1)
+      createOrOpenScaleEditor(clickedBar)
+    }
+    trackPointerGesture(event, move, up, () => pianoCanvas.classList.remove('panning'))
+    return
+  }
   if (effectiveTool() === 'select') {
     event.preventDefault(); event.stopPropagation()
     const rect = pianoCanvas.getBoundingClientRect(), startX = event.clientX - rect.left, startY = event.clientY - rect.top
@@ -1757,30 +2530,42 @@ pianoCanvas.addEventListener('pointerdown', event => {
     const move = (moveEvent: PointerEvent) => {
       const x = moveEvent.clientX - rect.left, y = moveEvent.clientY - rect.top
       if (Math.abs(x - startX) + Math.abs(y - startY) > 3) moved = true
-      selectionBox = { x1: startX, y1: startY, x2: x, y2: y }; renderPiano()
+      selectionBox = { x1: startX, y1: startY, x2: x, y2: y }; pianoFrameRender()
     }
     const up = (upEvent: PointerEvent) => {
-      document.removeEventListener('pointermove', move); document.removeEventListener('pointerup', up)
       const x = upEvent.clientX - rect.left, y = upEvent.clientY - rect.top
       if (moved) {
         const left = Math.min(startX, x), right = Math.max(startX, x), top = Math.min(startY, y), bottom = Math.max(startY, y)
-        const selectionTrack = activeTrack(), frequencyCache = new Map<string, number>()
-        const hits = selectionTrack.notes.filter(note => {
-          const y = selectionTrack.type === 'drum' ? drumRowY(note.drumId) : screenY(effectiveNoteFrequency(note, selectionTrack, frequencyCache))
+        const selectionTrack = activeTrack(), frequencyOf = createEffectiveNoteFrequency(selectionTrack, project, viewportIndex(selectionTrack).relationships.byId)
+        const pixelsPerBeat = 48 * view.scale
+        const voices = selectionTrack.type === 'drum' ? drumVoices(selectionTrack) : []
+        const hits = visibleNotes(selectionTrack, (left - view.offsetX) / pixelsPerBeat, (right - view.offsetX) / pixelsPerBeat).filter(note => {
+          const y = selectionTrack.type === 'drum' ? drumRowY(drumVoiceForNote(selectionTrack, note).id, voices) : screenY(frequencyOf(note))
           return y >= top && y <= bottom && screenX(note.beat + note.duration) >= left && screenX(note.beat) <= right
         }).map(note => note.id)
         for (const id of hits) selectedNoteIds.add(id)
         selectedNoteId = hits.at(-1) ?? selectedNoteId
+        if (!editingScaleId && selectionTrack.type !== 'drum') {
+          for (const label of pianoSvg.querySelectorAll<SVGTextElement>('.scale-define-label[data-define-id]')) {
+            const box = label.getBoundingClientRect()
+            const lx1 = box.left - rect.left, lx2 = box.right - rect.left
+            const ly1 = box.top - rect.top, ly2 = box.bottom - rect.top
+            if (lx2 >= left && lx1 <= right && ly2 >= top && ly1 <= bottom) {
+              selectedScaleIds.add(label.dataset.defineId!)
+            }
+          }
+        }
       } else if (noteElement?.dataset.noteId) {
         const id = noteElement.dataset.noteId
         selectedNoteIds.add(id); selectedNoteId = id
       }
-      selectionBox = null; renderPiano()
+      selectionBox = null; renderPiano(); aiDrawer?.refreshContext()
     }
-    document.addEventListener('pointermove', move); document.addEventListener('pointerup', up, { once: true }); return
+    trackPointerGesture(event, move, up, () => { selectionBox = null; renderPiano() }); return
   }
   if (noteElement) {
     event.preventDefault(); event.stopPropagation(); const track = activeTrack(), note = track.notes.find(item => item.id === noteElement.dataset.noteId); if (!note) return
+    if (editingScaleId) { showNoteMenu(note.id, event.clientX, event.clientY); return }
     if (selectedNoteIds.has(note.id)) selectedNoteId = note.id
     else selectOnly(note.id)
     renderPiano()
@@ -1790,32 +2575,38 @@ pianoCanvas.addEventListener('pointerdown', event => {
     const mode = Math.abs(pointerX - lineStart) <= Math.min(12, (lineEnd - lineStart) / 3) ? 'head' : Math.abs(pointerX - lineEnd) <= Math.min(12, (lineEnd - lineStart) / 3) ? 'tail' : 'body'
     const selectedNotes = track.notes.filter(item => selectedNoteIds.has(item.id))
     const selectedIds = new Set(selectedNotes.map(item => item.id)), timeIds = new Set(selectedIds)
-    for (const selected of selectedNotes) for (const child of descendants(track, selected.id)) timeIds.add(child.id)
+    const noteIndex = viewportIndex(track).relationships
+    if (track.type !== 'drum') for (const child of ratioDescendants(noteIndex, selectedIds)) timeIds.add(child.id)
     const timeNotes = track.notes.filter(item => timeIds.has(item.id))
+    const drumRows = track.type === 'drum' ? drumVoices(track) : []
+    const drumRowsById = new Map(drumRows.map((voice, index) => [voice.id, index]))
+    const originalDrumRows = selectedNotes.map(item => drumRowsById.get(drumVoiceForNote(track, item).id) ?? 0)
     const originalStates = new Map(timeNotes.map(item => [item.id, { beat: item.beat, duration: item.duration, frequency: item.frequency, drumId: item.drumId }]))
     const pitchRoots = selectedNotes.filter(item => !item.parentId)
     const shifted = $('#shift-mode').checked ? track.notes.filter(item => item.beat > originalBeat && !timeIds.has(item.id)) : []
     const shiftedBeats = new Map(shifted.map(item => [item.id, item.beat])); let moved = false, saved = false
+    const editedNotes = new Set([...timeNotes, ...shifted])
+    const finishDrag = () => { movingNotes = undefined; viewportIndexes.delete(track) }
+    const endBeat = totalBeats()
+    let minimum = -Infinity, maximum = Infinity
+    for (const [id, { beat, duration }] of originalStates) {
+      const selected = selectedIds.has(id)
+      if (mode === 'tail') {
+        if (!selected) continue
+        minimum = Math.max(minimum, MIN_NOTE_DURATION - duration)
+        maximum = Math.min(maximum, endBeat - beat - duration)
+      } else {
+        minimum = Math.max(minimum, -beat)
+        maximum = Math.min(maximum, mode === 'head' && selected ? duration - MIN_NOTE_DURATION : endBeat - beat - duration)
+      }
+    }
+    for (const item of shifted) {
+      const beat = shiftedBeats.get(item.id)!
+      minimum = Math.max(minimum, -beat)
+      maximum = Math.min(maximum, endBeat - beat - item.duration)
+    }
     let appliedDelta = 0
     const applyHorizontalDelta = (requestedDelta: number) => {
-      let minimum = -Infinity, maximum = Infinity
-      if (mode === 'tail') {
-        minimum = Math.max(...selectedNotes.map(item => MIN_NOTE_DURATION - originalStates.get(item.id)!.duration))
-        maximum = Math.min(...selectedNotes.map(item => totalBeats() - originalStates.get(item.id)!.beat - originalStates.get(item.id)!.duration))
-      } else if (mode === 'head') {
-        minimum = Math.max(...timeNotes.map(item => -originalStates.get(item.id)!.beat))
-        maximum = Math.min(
-          ...selectedNotes.map(item => originalStates.get(item.id)!.duration - MIN_NOTE_DURATION),
-          ...timeNotes.filter(item => !selectedIds.has(item.id)).map(item => totalBeats() - originalStates.get(item.id)!.beat - originalStates.get(item.id)!.duration)
-        )
-      } else {
-        minimum = Math.max(...timeNotes.map(item => -originalStates.get(item.id)!.beat))
-        maximum = Math.min(...timeNotes.map(item => totalBeats() - originalStates.get(item.id)!.beat - originalStates.get(item.id)!.duration))
-      }
-      if (shifted.length) {
-        minimum = Math.max(minimum, ...shifted.map(item => -(shiftedBeats.get(item.id) ?? item.beat)))
-        maximum = Math.min(maximum, ...shifted.map(item => totalBeats() - (shiftedBeats.get(item.id) ?? item.beat) - item.duration))
-      }
       appliedDelta = clamp(minimum, requestedDelta, Math.max(minimum, maximum))
       if (mode === 'tail') for (const item of selectedNotes) item.duration = originalStates.get(item.id)!.duration + appliedDelta
       else if (mode === 'head') for (const item of timeNotes) {
@@ -1830,59 +2621,71 @@ pianoCanvas.addEventListener('pointerdown', event => {
       const dxBeats = (moveEvent.clientX - startX) / (48 * view.scale), dyWorld = (moveEvent.clientY - startY) / view.scale
       if (Math.abs(moveEvent.clientX - startX) + Math.abs(moveEvent.clientY - startY) > 3) moved = true
       if (!moved) return
-      if (!saved) { checkpoint(); saved = true }
+      if (!saved) { checkpoint(); movingNotes = { track, notes: editedNotes }; saved = true }
       applyHorizontalDelta(dxBeats)
       if (mode === 'body' && track.type === 'drum') {
-        const voices = audio.getDrumVoices(track)
-        const indexOf = (item: JiNote) => voices.findIndex(voice => voice.id === originalStates.get(item.id)!.drumId)
-        const delta = clamp(-Math.min(...selectedNotes.map(indexOf)), Math.round(dyWorld / DRUM_ROW_HEIGHT), voices.length - 1 - Math.max(...selectedNotes.map(indexOf)))
-        for (const item of selectedNotes) {
-          const voice = voices[indexOf(item) + delta]
-          item.drumId = voice.id; item.frequency = 440 * 2 ** ((voice.midi - 69) / 12)
+        const delta = clamp(-Math.min(...originalDrumRows), Math.round(dyWorld / DRUM_ROW_HEIGHT), drumRows.length - 1 - Math.max(...originalDrumRows))
+        selectedNotes.forEach((item, index) => {
+          item.drumId = delta ? drumRows[originalDrumRows[index] + delta].id : originalStates.get(item.id)!.drumId
+        })
+      }
+      else if (mode === 'body') {
+        for (const root of pitchRoots) {
+          const original = originalStates.get(root.id)!
+          root.frequency = clamp(8, yToHz(hzToY(original.frequency) + dyWorld), 24000)
         }
+        recalculateRatioDescendants(noteIndex, pitchRoots.map(root => root.id))
       }
-      else if (mode === 'body') for (const root of pitchRoots) {
-        const original = originalStates.get(root.id)!
-        root.frequency = clamp(8, yToHz(hzToY(original.frequency) + dyWorld), 24000)
-        recalculateChildren(track, root.id)
-      }
-      renderPiano()
+      pianoFrameRender()
     }
     const up = (upEvent: PointerEvent) => {
-      document.removeEventListener('pointermove', move); document.removeEventListener('pointerup', up)
       if (!moved) return showNoteMenu(note.id, upEvent.clientX, upEvent.clientY)
       const snappedDelta = mode === 'tail'
         ? Math.max(project.snap || MIN_NOTE_DURATION, snap(originalDuration + appliedDelta)) - originalDuration
         : snap(originalBeat + appliedDelta) - originalBeat
       applyHorizontalDelta(snappedDelta)
-      if (mode === 'body' && track.type !== 'drum') for (const root of pitchRoots) { root.frequency = snapFrequency(root.frequency); recalculateChildren(track, root.id) }
+      if (mode === 'body' && track.type !== 'drum') {
+        for (const root of pitchRoots) {
+          if (root.edoPitchOverride && root.frequency === originalStates.get(root.id)!.frequency) continue
+          root.frequency = snapFrequency(root.frequency, root.beat)
+          delete root.edoPitchOverride
+        }
+        recalculateRatioDescendants(noteIndex, pitchRoots.map(root => root.id))
+      }
       if (mode === 'tail' || mode === 'head') currentNoteDuration = note.duration
-      renderPiano(); commit()
+      finishDrag(); renderPiano(); commit()
     }
-    document.addEventListener('pointermove', move); document.addEventListener('pointerup', up, { once: true }); return
+    trackPointerGesture(event, move, up, () => { if (saved) { finishDrag(); renderPiano(); commit() } }); return
   }
   const startX = event.clientX, startY = event.clientY, originalX = view.offsetX, originalY = view.offsetY; let panning = false
   const move = (moveEvent: PointerEvent) => {
     const dx = moveEvent.clientX - startX, dy = moveEvent.clientY - startY
     if (Math.abs(dx) + Math.abs(dy) > 4) panning = true
-    if (panning) { pianoCanvas.classList.add('panning'); view.offsetX = originalX + dx; view.offsetY = originalY + dy; renderPiano() }
+    if (panning) { pianoCanvas.classList.add('panning'); view.offsetX = originalX + dx; view.offsetY = originalY + dy; pianoFrameRender() }
   }
   const up = (upEvent: PointerEvent) => {
-    document.removeEventListener('pointermove', move); document.removeEventListener('pointerup', up); pianoCanvas.classList.remove('panning')
-    if (!panning) { if (activeTrack().type === 'drum') addDrumAt(upEvent.clientX, upEvent.clientY); else addRootAt(upEvent.clientX, upEvent.clientY) }
+    pianoCanvas.classList.remove('panning')
+    if (!panning && !editingScaleId) { if (activeTrack().type === 'drum') addDrumAt(upEvent.clientX, upEvent.clientY); else addRootAt(upEvent.clientX, upEvent.clientY) }
   }
-  document.addEventListener('pointermove', move); document.addEventListener('pointerup', up, { once: true })
+  trackPointerGesture(event, move, up, () => pianoCanvas.classList.remove('panning'))
+})
+pianoCanvas.addEventListener('dblclick', event => {
+  if (globalPianoMode || editingScaleId || activeTrack().type === 'drum') return
+  const target = (event.target as HTMLElement).closest<SVGElement>('[data-define-id]')
+  if (!target?.dataset.defineId) return
+  event.preventDefault(); event.stopPropagation()
+  openScaleEditor(target.dataset.defineId)
 })
 pianoCanvas.addEventListener('wheel', event => {
   event.preventDefault(); finishInlineAnnotation(false); const rect = pianoCanvas.getBoundingClientRect(), x = event.clientX - rect.left, y = event.clientY - rect.top
   if (activeTrack().type === 'drum' && !globalPianoMode && !event.ctrlKey && !event.metaKey) {
     const delta = event.deltaY * (event.deltaMode === 1 ? 24 : event.deltaMode === 2 ? rect.height : 1)
     if (event.shiftKey) view.offsetX -= delta
-    else view.offsetY = clamp(Math.min(58, rect.height - audio.getDrumVoices(activeTrack()).length * DRUM_ROW_HEIGHT * view.scale - 24), view.offsetY - delta, 58)
-    renderPiano(); return
+    else view.offsetY = clamp(Math.min(58, rect.height - drumVoices(activeTrack()).length * DRUM_ROW_HEIGHT * view.scale - 24), view.offsetY - delta, 58)
+    pianoFrameRender(); return
   }
   const old = view.scale, next = clamp(.45, old * Math.exp(-event.deltaY * .001), 2.6), worldX = (x - view.offsetX) / old, worldY = (y - view.offsetY) / old
-  view.scale = next; view.offsetX = x - worldX * next; view.offsetY = y - worldY * next; renderPiano()
+  view.scale = next; view.offsetX = x - worldX * next; view.offsetY = y - worldY * next; pianoFrameRender()
 }, { passive: false })
 pianoRuler.addEventListener('pointerdown', event => { event.preventDefault(); event.stopPropagation(); seekToBeat(worldBeat(event.clientX)) })
 
@@ -1890,7 +2693,7 @@ pianoRuler.addEventListener('pointerdown', event => { event.preventDefault(); ev
 function syncInlineAnnotation(): void {
   const editor = annotationEditorElement(); if (!editor || !editingAnnotationId) return
   const found = findAnnotation(editingAnnotationId); if (!found) return
-  found.annotation.html = editor.innerHTML; dirty = true
+  found.annotation.html = editor.innerHTML; store.dirty = true
 }
 function updateAnnotationFormat(): void {
   const editor = annotationEditorElement(), selection = getSelection(), format = $('#annotation-format')
@@ -1995,25 +2798,22 @@ $('#root-delete').addEventListener('click', deleteSelected); $('#note-delete').a
 for (const selector of ['#root-copy', '#copy-note', '#overview-copy']) $(selector).addEventListener('click', copySelectedNotes)
 for (const selector of ['#paste-note', '#overview-paste']) $(selector).addEventListener('click', pasteSelectedNotes)
 function commitFrequencyEdit(fieldSelector: '#root-hz' | '#note-hz'): void {
-  const field = $(fieldSelector), found = findNote(field.dataset.noteId || selectedNoteId); if (!found) return
+  const field = $(fieldSelector), found = findNote(field.dataset.noteId || selectedNoteId); if (!found || found.track.type === 'drum') return
   const entered = field.textContent?.trim() || ''
   if (entered === field.dataset.displayedValue) return
-  const value = Number(entered)
-  if (!Number.isFinite(value) || value < 8 || value > 24000) return showNoteMenu(found.note.id, innerWidth / 2, innerHeight / 2)
-  let root = found.note, parent = found.note
-  const visited = new Set<string>()
-  while (parent.parentId && parent.ratio && !visited.has(parent.id)) {
-    visited.add(parent.id)
-    const next = found.track.notes.find(note => note.id === parent.parentId); if (!next) break
-    root = next; parent = next
+  const index = viewportIndex(found.track).relationships
+  const edit = resolveFrequencyEdit(found.note, found.track, index, project, entered)
+  if (edit.error) {
+    field.textContent = field.dataset.displayedValue || ''
+    return toast(edit.error === 'input' ? '请输入 8–24000 Hz 范围内的频率、音分偏移、比值或 EDO 偏移'
+      : '调整后根音频率超出 8–24000 Hz', true)
   }
-  const currentFrequency = effectiveNoteFrequency(found.note, found.track)
-  const nextRootFrequency = root.frequency * value / currentFrequency
-  if (!Number.isFinite(nextRootFrequency) || nextRootFrequency < 8 || nextRootFrequency > 24000) {
-    toast('调整后根音频率超出 8–24000 Hz', true); return showNoteMenu(found.note.id, innerWidth / 2, innerHeight / 2)
-  }
-  checkpoint(); root.frequency = nextRootFrequency; recalculateChildren(found.track, root.id); renderPiano(); commit()
-  const frequency = effectiveNoteFrequency(found.note, found.track), text = frequency.toFixed(3)
+  checkpoint()
+  edit.root.frequency = edit.frequency
+  if (edit.exact) edit.root.edoPitchOverride = true
+  else if (tuningHarmonizationActive(project)) delete edit.root.edoPitchOverride
+  recalculateRatioDescendants(index, [edit.root.id]); renderPiano(); commit()
+  const frequency = createEffectiveNoteFrequency(found.track, project)(found.note), text = frequency.toFixed(3)
   field.textContent = text; field.dataset.displayedValue = text
   if (found.note.parentId && found.note.ratio) {
     $('#note-name-ratio').textContent = `${noteName(found.note, found.track)} · ${ratioText(found.note)}`
@@ -2024,6 +2824,8 @@ function commitFrequencyEdit(fieldSelector: '#root-hz' | '#note-hz'): void {
   }
 }
 for (const selector of ['#root-hz', '#note-hz'] as const) {
+  $(selector).setAttribute('inputmode', 'text')
+  $(selector).title = '频率（Hz）、+14c、*3/2 或 +2\\19'
   $(selector).addEventListener('blur', () => commitFrequencyEdit(selector))
   $(selector).addEventListener('keydown', event => {
     if (event.key === 'Enter') { event.preventDefault(); commitFrequencyEdit(selector); $(selector).blur() }
@@ -2041,35 +2843,149 @@ function bindNoteColor(inputId: string, resetId: string): void {
 bindNoteColor('#root-color', '#root-color-reset'); bindNoteColor('#note-color', '#note-color-reset')
 
 // 设置与运输栏
-$('#settings-snap').addEventListener('change', () => { checkpoint(); project.snap = Number($('#settings-snap').value); $('#snap-select').value = String(project.snap); renderPiano(); commit() })
+for (const selector of ['#signature-select', '#global-signature']) {
+  const input = $(selector)
+  input.addEventListener('keydown', event => { if (event.key === 'Enter') input.blur() })
+  input.addEventListener('change', () => {
+    const signature = parseSignature(input.value)
+    if (!signature) {
+      input.value = project.signature
+      return toast('拍号须为 分子/分母，范围为 1–255 / 1–128', true)
+    }
+    const value = `${signature.numerator}/${signature.denominator}`
+    if (value === project.signature) { input.value = value; return }
+    checkpoint()
+    project.signature = value
+    project.bars = projectBarsForContent(project)
+    if (audio.playing) { audio.stop(); setPlayState(false) }
+    renderAll(); commit()
+  })
+}
+$('#snap-select').addEventListener('change', () => {
+  checkpoint(); project.snap = Number($('#snap-select').value); renderSettings(); renderPiano(); commit()
+})
+$('#piano-metronome').addEventListener('click', () => {
+  checkpoint(); project.metronome = !project.metronome; audio.setMetronome(project.metronome); renderSettings(); commit()
+})
+$('#piano-note-names').addEventListener('click', () => setShowNoteNames(!showNoteNames))
+const noteNamesSetting = $<HTMLInputElement>('#settings-note-names')
+noteNamesSetting.addEventListener('change', () => setShowNoteNames(noteNamesSetting.checked))
 $('#settings-reset-view').addEventListener('click', () => { centrePiano(activeTrack()); renderPiano(); closePopups(false) })
 $('#global-settings').addEventListener('click', openGlobalSettings); $('#global-overlay').addEventListener('pointerdown', () => closePopups(false)); $('#global-scale').addEventListener('click', openScaleMenu)
-$('#global-bpm').addEventListener('change', () => { const value = Number($('#global-bpm').value); if (value < 20 || value > 400) return toast('BPM 范围为 20–400', true); checkpoint(); project.bpm = value; renderAll(); commit() })
-$('#global-signature').addEventListener('change', () => { checkpoint(); project.signature = $('#global-signature').value; renderAll(); commit() })
-$('#global-bars').addEventListener('change', () => { checkpoint(); project.bars = clamp(4, Math.round(Number($('#global-bars').value) || project.bars), 256); renderAll(); commit() })
-$('#global-snap').addEventListener('change', () => { checkpoint(); project.snap = Number($('#global-snap').value); renderAll(); commit() })
-$('#global-swing').addEventListener('change', () => { checkpoint(); project.swingEnabled = ($('#global-swing') as HTMLInputElement).checked; renderGlobalSettings(); commit() })
+$('#global-bpm').addEventListener('change', () => { const value = Number($('#global-bpm').value); if (value < 20 || value > 400) return toast('BPM 范围为 20–400', true); checkpoint(); project.bpm = value; project.bars = projectBarsForContent(project); renderAll(); commit() })
+$('#global-bars').addEventListener('change', () => {
+  const bars = Math.round(Number($('#global-bars').value) || project.bars)
+  if (!Number.isSafeInteger(bars)) {
+    $('#global-bars').value = String(project.bars)
+    return toast('工程小节数超出可表示范围', true)
+  }
+  checkpoint(); project.bars = projectBarsForContent(project, bars); renderAll(); commit()
+})
+function commitSwingChange(): void {
+  renderGlobalSettings()
+  commit()
+  if (audio.playing) void playFromCurrentPosition()
+}
+$('#global-swing').addEventListener('change', () => { checkpoint(); project.swingEnabled = ($('#global-swing') as HTMLInputElement).checked; commitSwingChange() })
+$('#global-swing-division').addEventListener('change', () => {
+  checkpoint()
+  const division = ($('#global-swing-division') as HTMLSelectElement).value
+  if (division === 'sixteenth') project.swingDivision = 'sixteenth'
+  else delete project.swingDivision
+  commitSwingChange()
+})
 $('#global-swing-amount').addEventListener('input', () => { $('#global-swing-value').textContent = `${Math.round(Number($('#global-swing-amount').value))}%` })
-$('#global-swing-amount').addEventListener('change', () => { checkpoint(); project.swingAmount = clamp(0, Number($('#global-swing-amount').value), 100); renderGlobalSettings(); commit() })
-$('#global-metronome').addEventListener('change', () => { checkpoint(); project.metronome = ($('#global-metronome') as HTMLInputElement).checked; commit() })
+$('#global-swing-amount').addEventListener('change', () => { checkpoint(); project.swingAmount = clamp(0, Number($('#global-swing-amount').value), 100); commitSwingChange() })
 $('#scale-apply').addEventListener('click', applyScaleForm); $('#scale-import').addEventListener('click', importTuning); $('#scale-export').addEventListener('click', exportTuning); $('#scale-default').addEventListener('click', setDefaultTuning)
-$('#scale-mode').addEventListener('change', updateScaleEditor); $('#scale-tonic').addEventListener('change', updateScaleEditor); $('#scale-edo').addEventListener('input', updateCustomTuningNames)
-$('#scale-preset-list').addEventListener('input', event => { const input = event.target as HTMLInputElement; if (input.dataset.pitchName !== undefined) scalePresetNames[Number(input.dataset.pitchName)] = input.value })
+$('#scale-tonic').addEventListener('change', updateScaleEditor)
+$('#scale-tonic-hz').addEventListener('input', () => { scaleTonicHzTouched = true })
+$('#scale-tonic-hz-reset').addEventListener('click', () => { scaleTonicHzTouched = true; $('#scale-tonic-hz').value = ''; updateScaleEditor() })
+$('#scale-edo').addEventListener('input', () => { $('#scale-quick-edo').value = $('#scale-edo').value; updateCustomTuningNames() })
+$('#scale-quick-edo').addEventListener('change', () => {
+  const quick = $('#scale-quick-edo').value
+  if (quick) { $('#scale-edo').value = quick; updateCustomTuningNames() }
+})
 $('#scale-root-name').addEventListener('input', () => { scalePresetNames[0] = $('#scale-root-name').value })
-$('#scale-system').addEventListener('change', () => { $('#scale-interval-list').innerHTML = ''; updateScaleEditor() }); $('#scale-add-interval').addEventListener('click', addTuningInterval)
+function reloadTuningRows(): void {
+  const system = scaleSystemFromForm()
+  const intervals = system === project.tuningSystem || ((system === 'ratio' || system === 'cents') && (project.tuningSystem === 'ratio' || project.tuningSystem === 'cents'))
+    ? project.tuningIntervals : []
+  $('#scale-interval-list').innerHTML = intervals.map(interval => tuningIntervalMarkup(system, interval)).join('')
+  updateScaleEditor()
+}
+$('#scale-system').addEventListener('change', reloadTuningRows)
+$('#scale-well-preset').addEventListener('change', updateScaleEditor)
+$('#scale-regular-preset').addEventListener('change', () => {
+  renderRegularControls(defaultRegularTemperament($('#scale-regular-preset').value as RegularTemperament['preset']))
+  updateRegularMapping()
+})
+for (const id of ['#scale-generator-fifth', '#scale-generator-third', '#scale-chain-steps']) $(id).addEventListener('input', updateRegularMapping)
+$('#scale-add-interval').addEventListener('click', addTuningInterval)
 $('#scale-interval-list').addEventListener('input', updateCustomTuningNames); $('#scale-interval-list').addEventListener('click', event => { const button = (event.target as HTMLElement).closest<HTMLElement>('[data-action="remove-tuning"]'); if (!button) return; button.closest('[data-tuning-row]')?.remove(); updateCustomTuningNames() })
 $('#piano-settings').addEventListener('click', openSettings); $('#back-to-tracks').addEventListener('click', closePiano); $('#open-global-piano').addEventListener('click', openGlobalPiano)
 $('#tool-pen').addEventListener('click', () => { activeTool = 'pen'; updateToolUi() })
+$('#tool-define').addEventListener('click', () => { activeTool = 'define'; updateToolUi() })
 $('#tool-select').addEventListener('click', () => { activeTool = 'select'; updateToolUi() })
 $('#tool-text').addEventListener('click', () => { activeTool = 'text'; updateToolUi() })
+$('#scale-edit-name').addEventListener('change', () => {
+  const definition = editingScaleDefinition(); if (!definition) return
+  checkpoint()
+  const value = $('#scale-edit-name').value.trim()
+  if (value) definition.name = value
+  else delete definition.name
+  commit()
+})
+$('#scale-edit-bar-num').addEventListener('change', () => {
+  const definition = editingScaleDefinition(); if (!definition) return
+  const bar = Math.round(Number($('#scale-edit-bar-num').value))
+  if (!Number.isSafeInteger(bar) || bar < 1) { $('#scale-edit-bar-num').value = String(definition.bar); return toast('小节须大于等于 1', true) }
+  if (bar === definition.bar) return
+  checkpoint()
+  project.scaleDefinitions = (project.scaleDefinitions ?? []).filter(item => item.id === definition.id || item.bar !== bar)
+  definition.bar = bar
+  project.scaleDefinitions.sort((a, b) => a.bar - b.bar)
+  if (bar > project.bars) project.bars = bar
+  commit()
+})
+$('#scale-edit-preset').addEventListener('change', () => {
+  const definition = editingScaleDefinition(); if (!definition) return
+  const value = $('#scale-edit-preset').value
+  if (!value) return
+  checkpoint()
+  if (value === '__tonic__') {
+    definition.nodes = [{ id: 'tonic' }]
+    delete definition.presetId
+  } else {
+    const preset = SCALE_PRESETS.find(item => item.id === value) ?? SCALE_PRESETS[0]
+    const previousPreset = SCALE_PRESETS.find(item => item.id === definition.presetId)
+    definition.nodes = buildPresetScaleNodes(preset.id)
+    definition.presetId = preset.id
+    if (!definition.name || (previousPreset && definition.name === previousPreset.name)) {
+      definition.name = preset.name
+      $('#scale-edit-name').value = preset.name
+    }
+  }
+  rebuildActiveScaleTrack()
+  selectOnly(null)
+  closePopups(false)
+  commit()
+})
+$('#scale-edit-delete').addEventListener('click', () => {
+  const definition = editingScaleDefinition(); if (!definition) return
+  checkpoint()
+  project.scaleDefinitions = (project.scaleDefinitions ?? []).filter(item => item.id !== definition.id)
+  closeScaleEditor()
+  commit('已删除调式定义')
+})
 $('#piano-follow').addEventListener('click', cyclePlaybackFollow)
 for (const selector of ['#overview-play', '#piano-play']) $(selector).addEventListener('click', togglePlay)
 for (const selector of ['#overview-stop', '#piano-stop']) $(selector).addEventListener('click', stopPlayback)
 for (const selector of ['#overview-loop', '#piano-loop']) $(selector).addEventListener('click', () => { checkpoint(); project.loop = !project.loop; renderAll(); commit() })
 $('#piano-undo').addEventListener('click', undo); $('#undo-button').addEventListener('click', undo); $('#redo-button').addEventListener('click', redo)
+$('#chord-graph-macro').addEventListener('click', generateChordGraphFromSelection)
 
 // 工程与全局设置
-$('#save-project').addEventListener('click', saveProject); $('#open-project').addEventListener('click', openProject); $('#import-midi').addEventListener('click', importMidi); $('#export-midi').addEventListener('click', exportMidiFile); $('#export-mp3').addEventListener('click', exportMp3File)
+$('#save-project').addEventListener('click', saveProject); $('#open-project').addEventListener('click', openProject); $('#import-midi').addEventListener('click', importScore); $('#export-midi').addEventListener('click', () => { $('#score-export-picker').removeAttribute('open'); void exportMidiFile() }); $('#export-musicxml').addEventListener('click', () => { $('#score-export-picker').removeAttribute('open'); void exportMusicXmlFile() }); $('#export-mp3').addEventListener('click', exportMp3File)
 $('#save-export-log').addEventListener('click', () => { void saveExportLog() })
 $('#import-track-code').addEventListener('click', openTrackCodeImport)
 $('#track-code-close').addEventListener('click', () => trackCodeDialog().close())
@@ -2077,37 +2993,41 @@ $('#track-code-copy').addEventListener('click', copyTrackCode)
 $('#track-code-import').addEventListener('click', importTrackCode)
 async function newProject(useDefault: boolean): Promise<void> {
   $('#new-project-picker').removeAttribute('open')
-  if (dirty && !await confirmAction('新建工程', '当前未保存的修改将被清空。')) return
+  if (store.dirty && !await confirmAction('新建工程', '当前未保存的修改将被清空。')) return
   audio.stop(); setPlayState(false)
-  project = useDefault ? makeDefaultProject() : makeProject()
+  const created = useDefault ? makeDefaultProject() : makeProject()
+  freshDefaultProjects.add(created)
+  replaceProject(created)
   activeTrackId = project.tracks[0].id; selectOnly(null); projectPath = undefined
-  history.length = 0; future.length = 0; currentBeat = 0; currentNoteDuration = 1; globalPianoMode = false
+  currentBeat = 0; currentNoteDuration = 1; globalPianoMode = false
   closePopups(); $('#track-view').classList.remove('hidden'); $('#piano-view').classList.add('hidden')
   renderAll(); commit(useDefault ? '已新建东方旧作音色预制工程' : '已新建空白工程')
   await Promise.all([restoreFonts(), restoreAudioClips()])
 }
 $('#new-project').addEventListener('click', () => { void newProject(false) })
 $('#new-default-project').addEventListener('click', () => { void newProject(true) })
-document.addEventListener('pointerdown', event => { const picker = $('#new-project-picker'); if (!picker.contains(event.target as Node)) picker.removeAttribute('open') })
+document.addEventListener('pointerdown', event => { for (const id of ['#new-project-picker', '#score-export-picker']) { const picker = $(id); if (!picker.contains(event.target as Node)) picker.removeAttribute('open') } })
 $('#project-name').addEventListener('change', () => { checkpoint(); project.name = $('#project-name').value.trim() || '未命名工程'; commit() })
-$('#bpm-input').addEventListener('change', () => { const value = Number($('#bpm-input').value); if (value < 20 || value > 400) { $('#bpm-input').value = String(project.bpm); return toast('BPM 范围为 20–400', true) } checkpoint(); project.bpm = value; commit() })
-$('#signature-select').addEventListener('change', () => { checkpoint(); project.signature = $('#signature-select').value; renderAll(); commit() })
-$('#snap-select').addEventListener('change', () => { checkpoint(); project.snap = Number($('#snap-select').value); renderPiano(); commit() })
+$('#bpm-input').addEventListener('change', () => { const value = Number($('#bpm-input').value); if (value < 20 || value > 400) { $('#bpm-input').value = String(project.bpm); return toast('BPM 范围为 20–400', true) } checkpoint(); project.bpm = value; project.bars = projectBarsForContent(project); renderAll(); commit() })
 
 document.addEventListener('keydown', event => {
-  if (event.key === 'Control') { controlHeld = true; updateToolUi(); return }
-  const editing = ['INPUT', 'SELECT'].includes((event.target as HTMLElement).tagName) || (event.target as HTMLElement).isContentEditable
+  setControlHeld(event.key === 'Control' || event.ctrlKey)
+  if (event.key === 'Control') return
+  const editing = ['INPUT', 'SELECT', 'TEXTAREA'].includes((event.target as HTMLElement).tagName) || (event.target as HTMLElement).isContentEditable
   if (event.key === 'Escape') { closePopups(true); return }
   if (editing) return
   if (event.code === 'Space') { event.preventDefault(); togglePlay() }
   if (globalPianoMode) {
     if (event.ctrlKey && event.key.toLowerCase() === 's') { event.preventDefault(); saveProject() }
+    if (event.ctrlKey && event.key.toLowerCase() === 'z') { event.preventDefault(); event.shiftKey ? redo() : undo() }
     return
   }
   if (event.key === 'Delete' || event.key === 'Backspace') deleteSelected()
   if (!event.ctrlKey && event.key.toLowerCase() === 'p') { activeTool = 'pen'; updateToolUi() }
+  if (!event.ctrlKey && event.key.toLowerCase() === 'd') { activeTool = 'define'; updateToolUi() }
   if (!event.ctrlKey && event.key.toLowerCase() === 'v') { activeTool = 'select'; updateToolUi() }
   if (!event.ctrlKey && event.key.toLowerCase() === 't') { activeTool = 'text'; updateToolUi() }
+  if (!event.ctrlKey && !event.metaKey && !event.altKey && event.key.toLowerCase() === 'g' && !$('#piano-view').classList.contains('hidden')) { event.preventDefault(); generateChordGraphFromSelection() }
   if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'c') { event.preventDefault(); copySelectedNotes() }
   if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'a') { event.preventDefault(); selectAllNotes() }
   if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'x') { event.preventDefault(); cutSelectedNotes() }
@@ -2116,11 +3036,12 @@ document.addEventListener('keydown', event => {
   if (event.ctrlKey && event.key.toLowerCase() === 'o') { event.preventDefault(); openProject() }
   if (event.ctrlKey && event.key.toLowerCase() === 'z') { event.preventDefault(); event.shiftKey ? redo() : undo() }
 })
-document.addEventListener('keyup', event => { if (event.key === 'Control') { controlHeld = false; updateToolUi(false) } })
-window.addEventListener('blur', () => { controlHeld = false; updateToolUi(false) })
+document.addEventListener('keyup', event => setControlHeld(event.ctrlKey))
+window.addEventListener('blur', () => setControlHeld(false))
+document.addEventListener('visibilitychange', () => { if (document.hidden) setControlHeld(false) })
 new ResizeObserver(() => repositionOpenNoteMenu()).observe($('#root-menu'))
 new ResizeObserver(() => repositionOpenNoteMenu()).observe($('#note-menu'))
 window.addEventListener('resize', () => { renderOverview(); renderPiano(); repositionOpenNoteMenu() })
-window.addEventListener('beforeunload', event => { if (dirty) { event.preventDefault(); event.returnValue = '' } })
+window.addEventListener('beforeunload', event => { store.flushAutosave(); if (store.dirty) { event.preventDefault(); event.returnValue = '' } })
 
-updateToolUi(); renderAll(); void Promise.all([restoreFonts(), restoreAudioClips()])
+updateToolUi(); renderAll(); void ensurePc98Available(); void Promise.all([restoreFonts(), restoreAudioClips()])

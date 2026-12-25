@@ -71,6 +71,7 @@ export function ratioValue(ratio: RatioSpec): number {
 const factorCache = new Map<number, ReadonlyArray<readonly [number, number]>>()
 
 export function primeFactors(value: number): ReadonlyArray<readonly [number, number]> {
+  if (!Number.isSafeInteger(value) || value < 2) return []
   const cached = factorCache.get(value)
   if (cached) return cached
   let remainder = value

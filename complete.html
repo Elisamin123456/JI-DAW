@@ -6,8 +6,8 @@
   <meta name="color-scheme" content="dark" />
   <title>纯律和音图 DAW</title>
   <link rel="icon" href="./complete-assets/favicon-CqQr6oo1.ico" />
-  <script type="module" crossorigin src="./complete-assets/index-ci8AHNuB.js"></script>
-  <link rel="stylesheet" crossorigin href="./complete-assets/index-pQ4RxNGs.css">
+  <script type="module" crossorigin src="./complete-assets/index-WpVmGxYO.js"></script>
+  <link rel="stylesheet" crossorigin href="./complete-assets/index-D1RW9iv2.css">
 </head>
 <body>
   <section id="track-view" class="view track-view">
@@ -24,6 +24,7 @@
         <button id="import-track-code" class="text-button">导入码</button>
         <button id="save-project" class="primary-button">保存</button>
         <button id="open-mixer" class="text-button">混音台</button>
+        <button id="open-ai-drawer" class="text-button ai-toggle-btn" data-ai-toggle aria-expanded="false" title="打开右侧 AI 作曲副驾驶">✦ AI</button>
       </nav>
     </header>
 
@@ -69,19 +70,28 @@
       <button id="back-to-tracks" class="back-button">‹ 编曲</button>
       <span id="active-track-dot" class="active-track-dot"></span>
       <strong id="active-track-name">轨道</strong>
-      <span id="piano-mode-label" class="piano-mode-label hidden">音符只读 · 文字可编辑</span>
+      <span id="piano-mode-label" class="piano-mode-label hidden">只读</span>
+      <div id="scale-edit-bar" class="scale-edit-bar hidden">
+        <span class="define-wordmark">Define:</span>
+        <input id="scale-edit-name" type="text" maxlength="80" placeholder="调式名称" aria-label="调式名称" />
+        <label class="scale-edit-field"><span>小节</span><input id="scale-edit-bar-num" type="number" min="1" step="1" value="1" aria-label="起始小节" /></label>
+        <select id="scale-edit-preset" aria-label="调式预设"></select>
+        <button type="button" id="scale-edit-delete" class="danger-button scale-edit-del">删除</button>
+      </div>
     </header>
 
     <footer class="piano-toolbar glass">
       <div class="tool-switch" aria-label="编辑工具">
-        <button id="tool-pen" class="tool-button active" title="笔工具：添加和编辑音符">✎</button>
-        <button id="tool-select" class="tool-button" title="框选工具（按住 Ctrl 临时切换）">□</button>
+        <button id="tool-pen" class="tool-button active" title="笔工具：添加和编辑音符（P）">✎</button>
+        <button id="tool-define" class="tool-button tool-define-btn" title="定义工具：按小节定义调式（D）">D</button>
+        <button id="tool-select" class="tool-button" title="框选工具（V，按住 Ctrl 临时切换）">□</button>
         <button id="tool-text" class="tool-button" title="注释工具（T）">T</button>
       </div>
       <label class="icon-check" title="连动后续音符"><input id="shift-mode" type="checkbox" /><span>⛓</span></label>
       <button id="piano-undo" class="toolbar-button" title="撤销">↶</button>
       <button id="copy-note" class="toolbar-button" title="复制所选音符（Ctrl+C）">▣</button>
       <button id="paste-note" class="toolbar-button" title="粘贴到播放光标（Ctrl+V）">▤</button>
+      <button id="chord-graph-macro" class="toolbar-button" title="由所选和弦生成和音图（G）" aria-label="由所选和弦生成和音图"><svg width="17" height="17" viewBox="0 0 18 18" fill="none" aria-hidden="true"><path d="M4.5 13.5H15M4.5 9H15M4.5 4.5H15" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><path d="M1.5 12L4 13.5L1.5 15Z" fill="currentColor"/><path d="M7.5 13.5V9" stroke="#6cd985" stroke-width="2"/><path d="M12.5 9V4.5" stroke="#6cd985" stroke-width="2"/><circle cx="12.5" cy="6.75" r="2.1" fill="#232331" stroke="#6cd985" stroke-width="1.3"/></svg></button>
       <span class="toolbar-spacer"></span>
       <button id="piano-stop" class="transport-circle" title="停止">■</button>
       <button id="piano-play" class="transport-circle play" title="播放/暂停">▶</button>
@@ -91,8 +101,10 @@
       <span class="toolbar-spacer"></span>
       <label class="piano-snap" title="时间吸附"><span>吸附</span><select id="snap-select" aria-label="时间吸附（以四分音符为 1 拍）"><option value="0.03125">1/32 拍</option><option value="0.0625">1/16 拍</option><option value="0.125">1/8 拍</option><option value="0.25">1/4 拍</option><option value="0.5">1/2 拍</option><option value="1">1 拍</option><option value="2">2 拍</option><option value="0.08333333333333333">1/12 拍（三十二分三连音）</option><option value="0.16666666666666666">1/6 拍（十六分三连音）</option><option value="0.3333333333333333">1/3 拍（八分三连音）</option><option value="0.6666666666666666">2/3 拍（四分三连音）</option><option value="0">关闭</option></select></label>
       <button id="piano-metronome" class="toolbar-button" title="节拍器" aria-pressed="false">节拍器</button>
+      <button id="piano-note-names" class="toolbar-button" title="音名显示：关闭（点击开启，按住 Ctrl 临时显示）" aria-pressed="false">音名</button>
       <button id="piano-settings" class="toolbar-button" title="钢琴窗设置">⚙</button>
       <button id="piano-mixer" class="toolbar-button" title="混音台">≋</button>
+      <button id="piano-ai" class="toolbar-button ai-toggle-btn" data-ai-toggle aria-expanded="false" title="打开右侧 AI 作曲副驾驶">✦ AI</button>
     </footer>
 
     <div id="piano-overlay" class="piano-overlay"></div>
@@ -158,6 +170,7 @@
     <article id="settings-menu" class="settings-menu glass">
       <header><strong>钢琴窗设置</strong><button class="close-popup menu-icon">×</button></header>
       <label><span>时间吸附</span><output id="settings-snap"></output></label>
+      <label><span>音名显示</span><input id="settings-note-names" type="checkbox" /></label>
       <label><span>视图</span><button id="settings-reset-view" class="source-picker">复位缩放与位置</button></label>
     </article>
 
@@ -176,22 +189,22 @@
     <label><span>BPM</span><input id="global-bpm" inputmode="decimal" /></label>
     <label><span>拍号</span><input id="global-signature" type="text" placeholder="4/4" title="分子 1–255 / 分母 1–128" spellcheck="false" /></label>
     <label><span>小节数</span><input id="global-bars" type="number" min="4" /></label>
-    <label class="swing-row"><span>Swing</span><input id="global-swing" type="checkbox" title="启用 Swing"><input id="global-swing-amount" type="range" min="0" max="100" step="1" value="50" title="Swing 强度"><output id="global-swing-value">50%</output></label>
+    <label class="swing-row"><span>Swing</span><input id="global-swing" type="checkbox" title="启用 Swing"><select id="global-swing-division" aria-label="Swing 拍位"><option value="eighth">1/8</option><option value="sixteenth">1/16</option></select><input id="global-swing-amount" type="range" min="0" max="100" step="1" value="50" title="Swing 强度"><output id="global-swing-value">50%</output></label>
     <label><span>音高吸附</span><button id="global-scale" class="source-picker">调律系统…</button></label>
   </article>
 
   <article id="scale-menu" class="scale-menu glass">
     <header><div><strong>调律设置</strong></div><button class="close-popup menu-icon">×</button></header>
-    <label class="scale-mode-row"><span>主音</span><select id="scale-tonic">
-      <option value="0">C</option><option value="1">C♯</option><option value="2">D</option><option value="3">E♭</option><option value="4">E</option><option value="5">F</option><option value="6">F♯</option><option value="7">G</option><option value="8">A♭</option><option value="9">A</option><option value="10">B♭</option><option value="11">B</option>
-    </select></label>
-    <label class="scale-mode-row"><span>体系</span><select id="scale-system"><option value="preset">纯律 (Just Intonation)</option><option value="well">良律 (Well Temperament)</option><option value="regular">规则律制 (Regular Temperament)</option><option value="edo">N-EDO</option><option value="cents">Free Cents</option></select></label>
-    <label id="scale-ji-row" class="scale-mode-row"><span>纯律</span><select id="scale-ji-preset">
-      <option value="duodene">Duodene</option><option value="ptolemy">Ptolemy's intense diatonic</option><option value="pythagorean">毕达哥拉斯律 (Pythagorean)</option><option value="septimal-ji">7-limit JI</option><option value="custom">Custom JI</option><option value="saved">工程中保存的比值</option>
-    </select></label>
-    <section id="scale-preset-panel"><label class="scale-mode-row"><span>调式</span><select id="scale-mode">
-      <option value="chromatic">全部音级</option><option value="ionian">大调</option><option value="dorian">多利亚</option><option value="phrygian">弗里吉亚</option><option value="lydian">利底亚</option><option value="mixolydian">混合利底亚</option><option value="aeolian">Aeolian（自然小调）</option><option value="locrian">洛克里亚</option><option value="major-pentatonic">大调五声音阶</option><option value="minor-pentatonic">小调五声音阶</option>
-    </select></label><div id="scale-preset-list" class="tuning-preview-list"></div></section>
+    <div id="scale-tonic-row" class="scale-mode-row">
+      <span>主音</span>
+      <div class="scale-tonic-fields">
+        <select id="scale-tonic" aria-label="主音音名">
+          <option value="0">C</option><option value="1">C♯</option><option value="2">D</option><option value="3">E♭</option><option value="4">E</option><option value="5">F</option><option value="6">F♯</option><option value="7">G</option><option value="8">A♭</option><option value="9">A</option><option value="10">B♭</option><option value="11">B</option>
+        </select>
+        <span id="scale-tonic-hz-group" class="scale-tonic-hz-group"><input id="scale-tonic-hz" type="number" min="8" max="24000" step="any" placeholder="261.626" aria-label="主音频率（Hz）" /><small>Hz</small><button type="button" id="scale-tonic-hz-reset" class="text-button" title="恢复当前主音默认 12-TET 频率">默认</button></span>
+      </div>
+    </div>
+    <label class="scale-mode-row"><span>体系</span><select id="scale-system"><option value="preset">纯律 (Just Intonation)</option><option value="ratio">自定义纯律 (Custom JI)</option><option value="well">良律 (Well Temperament)</option><option value="regular">规则律制 (Regular Temperament)</option><option value="edo">N-EDO</option><option value="cents">Free Cents</option></select></label>
     <section id="scale-well-panel" class="hidden">
       <label class="scale-mode-row"><span>预设</span><select id="scale-well-preset">
         <option value="werckmeister-iii">Werckmeister III</option><option value="kirnberger-iii">Kirnberger III</option><option value="vallotti">Vallotti</option><option value="young-ii">Young II</option>
@@ -210,13 +223,12 @@
       </label>
       <output id="scale-regular-mapping" class="tuning-naming-help" aria-live="polite"></output>
     </section>
-    <label id="scale-harmonize-row" class="scale-harmonize-row"><input id="scale-harmonize" type="checkbox" aria-describedby="scale-harmonize-help"><span><strong>调和全部音符</strong><small id="scale-harmonize-help"></small></span></label>
+    <label id="scale-harmonize-row" class="scale-harmonize-row"><input id="scale-harmonize" type="checkbox"><span><strong>调和全部音符</strong></span></label>
     <section id="scale-custom-panel" class="hidden">
       <label id="scale-reference-row" class="scale-mode-row"><span id="scale-reference-label">Reference Hz</span><input id="scale-reference-hz" aria-labelledby="scale-reference-label" type="number" min="0" step="any" placeholder="440"></label>
       <div id="scale-edo-row" class="scale-mode-row"><label for="scale-edo">等分</label><input id="scale-edo" type="number" min="2" max="9999" value="12"><select id="scale-quick-edo" aria-label="常用 EDO"><option value="">常用 EDO</option><option value="12">12-EDO</option><option value="19">19-EDO</option><option value="22">22-EDO</option><option value="31">31-EDO</option><option value="53">53-EDO</option></select></div>
       <div class="tuning-root-row"><input id="scale-root-name" placeholder="C" maxlength="80" aria-label="基音音名"><span id="scale-root-value">1/1</span><small>基音</small></div>
       <div id="scale-interval-list" class="scale-interval-list"></div>
-      <p id="scale-interval-help" class="tuning-naming-help"></p>
       <button id="scale-add-interval" class="source-picker tuning-add">＋ 添加音程</button>
     </section>
     <footer class="tuning-footer"><button id="scale-import" class="text-button">导入</button><button id="scale-export" class="text-button">导出</button><button id="scale-default" class="text-button">设为默认</button><select id="scale-export-format" aria-label="调律表导出格式"><option value="jituning">JITUNING</option><option value="scl">Scala SCL</option><option value="kbm">Scala KBM</option><option value="tun">AnaMark TUN</option></select><button id="scale-apply" class="primary-button">应用</button></footer>
@@ -234,8 +246,74 @@
   <div id="toast" class="toast"></div>
   <input id="fallback-file" class="hidden" type="file" />
   <dialog id="mixer-dialog" class="mixer-dialog glass" aria-labelledby="mixer-title">
-    <header><div><strong id="mixer-title">混音台</strong><small>轨道电平 · 三段 EQ · 立体声房间混响</small></div><button id="close-mixer" class="text-button">关闭 ×</button></header>
-    <div id="mixer-channels" class="mixer-channels"></div>
+    <header><div><strong id="mixer-title">混音台</strong></div><button id="close-mixer" class="text-button">关闭 ×</button></header>
+    <div class="mixer-layout">
+      <div id="mixer-channels" class="mixer-channels"></div>
+      <aside id="mixer-fx-rack" class="mixer-fx-rack" aria-label="轨道效果器机架"></aside>
+    </div>
   </dialog>
+
+  <aside id="ai-drawer" class="ai-drawer glass" aria-label="AI 作曲副驾驶">
+    <header class="ai-drawer-head">
+      <div class="ai-head-title">
+        <strong>✦ AI 作曲</strong>
+        <span id="ai-mode-badge" class="ai-mode-badge">本地 Codex</span>
+      </div>
+      <div class="ai-head-actions">
+        <button id="ai-copy-context" class="ai-icon-btn" title="复制系统规范与当前 @上下文 给外部 AI">复制</button>
+        <button id="ai-paste-toggle" class="ai-icon-btn" title="粘贴外部 AI 生成的 jidaw-actions 指令并应用">粘贴</button>
+        <button id="ai-settings-toggle" class="ai-icon-btn" title="AI 连接设置">⚙</button>
+        <button id="ai-clear" class="ai-icon-btn" title="清空对话">清空</button>
+        <button id="ai-close" class="menu-icon" title="收起右侧抽屉">×</button>
+      </div>
+    </header>
+    <div id="ai-bridge-status" class="ai-bridge-status">初始化中…</div>
+
+    <section id="ai-settings-panel" class="ai-subpanel hidden">
+      <label class="ai-field"><span>连接方式</span>
+        <select id="ai-provider-mode">
+          <option value="codex">本地 Codex CLI</option>
+          <option value="gemini">Google Gemini API</option>
+          <option value="openai-compatible">OpenAI 兼容 / Ollama</option>
+        </select>
+      </label>
+      <label id="ai-codex-model-row" class="ai-field"><span>Codex 模型</span>
+        <select id="ai-codex-model">
+          <option value="gpt-6.3-astra">GPT-6.3 Astra</option>
+          <option value="gpt-6.2-sol">GPT-6.2 Sol</option>
+          <option value="">默认</option>
+        </select>
+      </label>
+      <label id="ai-codex-effort-row" class="ai-field"><span>推理强度</span>
+        <select id="ai-codex-effort">
+          <option value="low">Low</option>
+          <option value="medium">Medium</option>
+          <option value="high">High</option>
+          <option value="xhigh">XHigh</option>
+        </select>
+      </label>
+      <label id="ai-base-url-row" class="ai-field"><span>Base URL</span><input id="ai-base-url" type="text" placeholder="https://api.openai.com/v1" spellcheck="false" /></label>
+      <label id="ai-api-key-row" class="ai-field"><span>API Key</span><input id="ai-api-key" type="password" placeholder="API Key" autocomplete="off" /></label>
+      <label id="ai-model-row" class="ai-field"><span>模型</span><input id="ai-model" type="text" placeholder="gemini-2.5-flash / gpt-4o-mini" spellcheck="false" /></label>
+      <label class="ai-check-row"><input id="ai-auto-apply" type="checkbox" /><span>自动应用指令</span></label>
+    </section>
+
+    <section id="ai-paste-panel" class="ai-subpanel hidden">
+      <textarea id="ai-paste-input" rows="5" placeholder="粘贴 Antigravity 或其他 AI 输出的 jidaw-actions JSON 指令块…" spellcheck="false"></textarea>
+      <div class="ai-paste-actions"><button id="ai-paste-apply" class="primary-button">解析并应用到工程</button></div>
+    </section>
+
+    <div id="ai-messages" class="ai-messages"></div>
+
+    <footer class="ai-composer">
+      <div id="ai-quick-mentions" class="ai-quick-mentions"></div>
+      <div id="ai-mention-chips" class="ai-mention-chips"></div>
+      <div class="ai-input-wrap">
+        <div id="ai-mention-menu" class="ai-mention-menu glass" role="listbox" aria-label="选择上下文 Mention"></div>
+        <textarea id="ai-input" rows="1" placeholder="输入 @ 提及选中音符或当前轨；Enter 发送，Shift+Enter 换行…" spellcheck="false"></textarea>
+        <button id="ai-send" class="primary-button ai-send-btn">发送</button>
+      </div>
+    </footer>
+  </aside>
 </body>
 </html>

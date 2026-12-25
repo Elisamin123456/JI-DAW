@@ -35,7 +35,7 @@ function wav(): Uint8Array<ArrayBuffer> {
 
 // A tiny looping SoundFont keeps SF2 coverage deterministic and independent of
 // external sound banks, including 128+ sequential notes and release tails.
-function sf2(): Uint8Array<ArrayBuffer> {
+function sf2(pitchEnvelope = 0, release = 1200, modulation: number[][] = []): Uint8Array<ArrayBuffer> {
   const join = (...arrays: Uint8Array[]): Uint8Array<ArrayBuffer> => {
     const result = new Uint8Array(arrays.reduce((n, array) => n + array.length, 0)); let at = 0
     for (const array of arrays) { result.set(array, at); at += array.length }; return result
@@ -49,23 +49,96 @@ function sf2(): Uint8Array<ArrayBuffer> {
     const bytes = new Uint8Array(size * entries.length)
     entries.forEach((entry, i) => entry(new DataView(bytes.buffer, size * i, size))); return bytes
   }
-  const pcm = new Uint8Array(4410 * 2), pv = new DataView(pcm.buffer)
-  for (let i = 0; i < 4410; i++) pv.setInt16(i * 2, Math.sin(2 * Math.PI * 440 * i / rate) * 10000, true)
+  const length = pitchEnvelope ? 12 * rate : 4410
+  const pcm = new Uint8Array(length * 2), pv = new DataView(pcm.buffer)
+  for (let i = 0; i < length; i++) pv.setInt16(i * 2, Math.sin(2 * Math.PI * 440 * i / rate) * 10000, true)
   const phdr = records(38, [v => { v.setUint8(0, 80); v.setUint16(24, 0, true) }, v => v.setUint16(24, 1, true)])
   const inst = records(22, [v => v.setUint8(0, 73), v => v.setUint16(20, 1, true)])
   const bags = (end: number) => records(4, [() => {}, v => v.setUint16(0, end, true)])
   const gens = (entries: number[][]) => records(4, entries.map(([op, value]) => v => { v.setUint16(0, op, true); v.setInt16(2, value, true) }))
   const shdr = records(46, [v => {
-    v.setUint8(0, 83); v.setUint32(24, 4410, true); v.setUint32(28, 0, true); v.setUint32(32, 4410, true)
+    v.setUint8(0, 83); v.setUint32(24, length, true); v.setUint32(28, 0, true); v.setUint32(32, length, true)
     v.setUint32(36, rate, true); v.setUint8(40, 69); v.setUint16(44, 1, true)
   }, () => {}])
+  const instrumentGens = [...modulation, [38, release], ...(pitchEnvelope ? [[7, pitchEnvelope]] : [[54, 1]]), [53, 0]]
   const pdta = join(text('pdta'), chunk('phdr', phdr), chunk('pbag', bags(1)), chunk('pmod', new Uint8Array()), chunk('pgen', gens([[41, 0]])),
-    chunk('inst', inst), chunk('ibag', bags(3)), chunk('imod', new Uint8Array()), chunk('igen', gens([[38, 1200], [54, 1], [53, 0]])), chunk('shdr', shdr))
+    chunk('inst', inst), chunk('ibag', bags(instrumentGens.length)), chunk('imod', new Uint8Array()), chunk('igen', gens(instrumentGens)), chunk('shdr', shdr))
   return chunk('RIFF', join(text('sfbk'), chunk('LIST', text('INFO')), chunk('LIST', join(text('sdta'), chunk('smpl', pcm))), chunk('LIST', pdta)))
 }
 
-async function reference(tracks: Track[], audioBuffer?: AudioBuffer, fontBytes?: Uint8Array): Promise<AudioBuffer> {
-  const context = new OfflineAudioContext(2, 29 * rate, rate)
+const stopTestRate = 51_200 // 50 ms is exactly 20 render quanta.
+function peakBetween(buffer: AudioBuffer, from: number, to: number): number {
+  let peak = 0
+  for (let channel = 0; channel < buffer.numberOfChannels; channel++) {
+    const pcm = buffer.getChannelData(channel)
+    for (let i = Math.round(from * buffer.sampleRate); i < Math.round(to * buffer.sampleRate); i++) {
+      peak = Math.max(peak, Math.abs(pcm[i]))
+    }
+  }
+  return peak
+}
+
+async function testSf2Stop(): Promise<object[]> {
+  const modulation = [[5, 25], [6, 32], [7, 18], [8, 9200], [10, 40], [11, 48], [13, 30], [21, -4800], [26, -3600]]
+  const results: object[] = []
+  for (const [label, release, duration] of [['long release with LFOs', 1200, 1], ['pruned voices', -12000, .1]] as const) {
+    const context = new OfflineAudioContext(2, stopTestRate * 2, stopTestRate)
+    const player = await createSF2Player(context, sf2(0, release, modulation))
+    player.output.connect(context.destination)
+    for (const start of [0, .2, .5, .8]) {
+      const id = player.noteOnExact(69, 69.1, 100, start)
+      player.noteOffVoice(id, start + duration)
+    }
+    player.allSoundOff(.05)
+    const restart = player.noteOnExact(69, 69.1, 100, 1.6)
+    player.noteOffVoice(restart, 1.8)
+    const pcm = await context.startRendering()
+    const beforeStop = peakBetween(pcm, .01, .05), duringFade = peakBetween(pcm, .05, .055)
+    const afterStop = peakBetween(pcm, .07, 1.5), afterRestart = peakBetween(pcm, 1.6, 1.8)
+    assert(beforeStop > .01 && duringFade > 0 && afterStop === 0 && afterRestart > .01,
+      "SF2 allSoundOff (" + label + "): " + JSON.stringify({ beforeStop, duringFade, afterStop, afterRestart }))
+    results.push({ test: "SF2 allSoundOff (" + label + ")", beforeStop, duringFade, afterStop, afterRestart })
+  }
+
+  const context = new OfflineAudioContext(2, stopTestRate * 2, stopTestRate)
+  const engine = new AudioEngine()
+  const AudioContext = window.AudioContext
+  try {
+    // Initialize the production mixer graph with an offline audio clock.
+    window.AudioContext = function () { return context } as unknown as typeof AudioContext
+    ;(engine as any).getContext()
+  } finally { window.AudioContext = AudioContext }
+  engine.resume = async () => {}
+  const font = track("stop-sf2"), synth = track("stop-synth"), builtin = track("stop-sample"), audio = track("stop-audio")
+  font.instrument.kind = "sf2"
+  await engine.loadSf2(font, sf2(0, 1200, modulation))
+  builtin.instrument.kind = "builtin"; builtin.instrument.builtinId = "salamander-piano"
+  const buffer = context.createBuffer(1, stopTestRate, stopTestRate)
+  const samples = buffer.getChannelData(0)
+  for (let i = 0; i < samples.length; i++) samples[i] = .25 * Math.sin(2 * Math.PI * 330 * i / stopTestRate)
+  ;(engine as any).builtinBuffers.set("salamander-piano", new Map([[69, buffer]]))
+  for (const item of [font, synth, builtin]) item.notes = [0, .2, .5, .8].map((start, i) =>
+    ({ id: item.id + i, trackId: item.id, beat: start * 5, duration: 5, frequency: 440, velocity: .75 }))
+  audio.type = "audio"
+  audio.audioClips = [0, .2, .5, .8].map((start, i) =>
+    ({ id: audio.id + i, trackId: audio.id, name: "test", beat: start * 5, sourceDuration: 1 }))
+  for (const clip of audio.audioClips) (engine as any).audioBuffers.set(clip.id, buffer)
+  const score = { ...project([font, synth, builtin, audio]), bpm: 300, metronome: true }
+  await engine.play(score, 0, () => {}, () => {})
+  // Transport adds 180 ms of lead-in. Stop 50 ms into the score.
+  const suspended = context.suspend(.23), rendered = context.startRendering()
+  await suspended
+  engine.stop()
+  await context.resume()
+  const pcm = await rendered
+  const beforeStop = peakBetween(pcm, .19, .23), afterStop = peakBetween(pcm, .25, 1.68)
+  assert(beforeStop > .01 && afterStop === 0, "AudioEngine.stop PCM: " + JSON.stringify({ beforeStop, afterStop }))
+  results.push({ test: "AudioEngine.stop with SF2, synth, samples, clips and metronome", beforeStop, afterStop })
+  return results
+}
+
+async function reference(tracks: Track[], audioBuffer?: AudioBuffer, fontBytes?: Uint8Array, seconds = 29): Promise<AudioBuffer> {
+  const context = new OfflineAudioContext(2, seconds * rate, rate)
   const compressor = context.createDynamicsCompressor(), master = context.createGain()
   compressor.threshold.value = -14; compressor.knee.value = 12; compressor.ratio.value = 8
   compressor.attack.value = .002; compressor.release.value = .16; master.gain.value = .82
@@ -95,7 +168,7 @@ async function reference(tracks: Track[], audioBuffer?: AudioBuffer, fontBytes?:
 }
 
 async function run() {
-  const results: object[] = []
+  const results = await testSf2Stop()
   const sample = new AudioBuffer({ numberOfChannels: 2, length: rate * 2 + 17, sampleRate: rate })
   for (let i = 0; i < sample.length; i++) { sample.getChannelData(0)[i] = .25 * Math.sin(i * 2 * Math.PI * 440 / rate); sample.getChannelData(1)[i] = .2 * Math.sin(i * 2 * Math.PI * 660 / rate) }
   sample.getChannelData(0)[33] = NaN; sample.getChannelData(1)[34] = Infinity
@@ -152,6 +225,51 @@ async function run() {
   }
   assert(sfError < .002, `SF2 boundary/voice-limit mismatch: ${sfError}`)
   results.push({ test: 'SF2 shared bank / sorted 150 voices / release continuity', maximumError: sfError })
+
+
+  const resumedSynth = track('resumed-synth')
+  resumedSynth.notes = [{ id: 'sustain', trackId: resumedSynth.id, beat: .123, duration: 43.5, frequency: 330.123, velocity: .5 }]
+  font.notes = [{ id: 'loop', trackId: font.id, beat: .375, duration: 42, frequency: 440, velocity: 100 / 127 }]
+  const resumedTracks = [resumedSynth, font], resumedReference = await reference(resumedTracks, undefined, fontBytes, 48)
+  let resumedCount = 0, resumedError = 0, maxResumedPcm = 0, resumedErrorAt = 0, boundaryError = 0, previousSample = 0
+  for await (const chunk of engine.renderChunks(project(resumedTracks))) {
+    resumedCount++
+    maxResumedPcm = Math.max(maxResumedPcm, chunk.buffer.duration)
+    const actual = chunk.buffer.getChannelData(0), wanted = resumedReference.getChannelData(0)
+    if (chunk.completedFrames) {
+      const jump = actual[chunk.from] - previousSample
+      const wantedJump = wanted[chunk.completedFrames] - wanted[chunk.completedFrames - 1]
+      boundaryError = Math.max(boundaryError, Math.abs(jump - wantedJump))
+    }
+    previousSample = actual[chunk.from + chunk.length - 1]
+    for (let i = 0; i < chunk.length; i++) {
+      const error = Math.abs(actual[chunk.from + i] - wanted[chunk.completedFrames + i])
+      if (error > resumedError) { resumedError = error; resumedErrorAt = (chunk.completedFrames + i) / rate }
+    }
+  }
+  assert(resumedCount === 3 && maxResumedPcm < 30.02 && resumedError < .004 && boundaryError < .001,
+    `Resumed synth/SF2 mismatch: ${resumedError} at ${resumedErrorAt}s, boundary ${boundaryError}, ${maxResumedPcm}s allocated`)
+  results.push({ test: 'resumed long synth and SF2 loop across two boundaries', maximumError: resumedError, boundaryError, maxPcmSeconds: maxResumedPcm })
+
+  const slowed = track('sf2-pitch-envelope'); slowed.instrument.kind = 'sf2'
+  slowed.notes = [{ id: 'slowed', trackId: slowed.id, beat: 0, duration: 26, frequency: 440, velocity: 100 / 127 }]
+  const slowedBytes = sf2(-1200)
+  await engine.loadSf2(slowed, slowedBytes)
+  const slowedReference = (await reference([slowed], undefined, slowedBytes)).getChannelData(0)
+  let afterBoundaryEnergy = 0, maxSlowedError = 0
+  for await (const chunk of engine.renderChunks(project([slowed]))) {
+    if (!chunk.completedFrames) continue
+    const actual = chunk.buffer.getChannelData(0)
+    for (let i = 0; i < chunk.length; i++) {
+      const expected = slowedReference[chunk.completedFrames + i]
+      const sample = actual[chunk.from + i]
+      maxSlowedError = Math.max(maxSlowedError, Math.abs(sample - expected))
+      if (chunk.completedFrames + i >= 23 * rate) afterBoundaryEnergy += sample ** 2
+    }
+  }
+  assert(afterBoundaryEnergy > 1 && maxSlowedError < .004,
+    'Slowed SF2 sample lost its 20-second boundary tail: ' + afterBoundaryEnergy + ', max error ' + maxSlowedError)
+  results.push({ test: '12-second SF2 sample at -1200 cents continues after 20 seconds', afterBoundaryEnergy, maxSlowedError })
 
   const drumFont = track('sf2-drums'); drumFont.type = 'drum'; drumFont.instrument.kind = 'sf2'
   drumFont.volume = .005; drumFont.drumVolumes = { kick: .5 }

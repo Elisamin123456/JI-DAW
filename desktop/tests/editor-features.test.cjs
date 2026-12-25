@@ -1,14 +1,18 @@
-const { test } = require('node:test')
+const { test, describe } = require('node:test')
 const assert = require('node:assert/strict')
 const fs = require('node:fs')
 const ts = require('typescript')
 require.extensions['.ts'] = (module, filename) => module._compile(ts.transpileModule(fs.readFileSync(filename, 'utf8'), { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText, filename)
-const { CHORD_PRESETS, chordRatios, createChordNotes } = require('../src/chords.ts')
-const { tuningPitches, tuningFrequencyName, tuningNoteName, generateTwelveToneRatios, customPitchName } = require('../src/tuning.ts')
+const { buildChordHarmonicGraph, CHORD_PRESETS, chordRatios, createChordNotes, inferAdjacentIntervalRatio } = require('../src/chords.ts')
+const { tuningPitches, tuningFrequencyName, tuningNoteName, generateTwelveToneRatios, customPitchName,
+  fjsIntervalFifths, fjsIntervalQuality, intervalQualityMarker, isOtonalInterval,
+  pitchNameForOffset, PITCH_MODES, rationalSpelling, spelledNotePitch, spellingForFifths } = require('../src/tuning.ts')
 const { drumVoice } = require('../src/drums.ts')
 const { exportMidi } = require('../src/midi-export.ts')
 const { sf2PercussionMaps } = require('../src/sf2-percussion.ts')
 const { primeLimit } = require('../src/ratio.ts')
+const { swungBeat, swungNoteRange } = require('../src/timing.ts')
+const { sanitizeProject } = require('../src/project-codec.ts')
 const { defaultSf2Instrument, bundledSoundfontId } = require('../src/soundfonts.ts')
 const tuning = { pitchTonic: 0, pitchMode: 'chromatic', pitchRatios: generateTwelveToneRatios('chromatic'), tuningSystem: 'ratio', tuningEdo: 31, tuningIntervals: [{ numerator: 11, denominator: 9 }, { numerator: 5, denominator: 4, name: '自定三度' }] }
 const tonic = 261.625565
@@ -40,11 +44,11 @@ test('custom pitch names preserve exact ratios, EDO steps, labels and octaves', 
 
 test('preset spelling follows the tuning degree rather than nearest semitone, with correct B-sharp octave', () => {
   const preset = { ...tuning, tuningSystem: 'preset', pitchTonic: 1, pitchMode: 'ionian', pitchRatios: generateTwelveToneRatios('ionian') }
-  assert.equal(tuningFrequencyName(tonic * 2 ** (1 / 12) * 15 / 8, preset), 'B♯4')
+  assert.equal(tuningFrequencyName(tonic * 2 ** (1 / 12) * 15 / 8, preset), 'B♯4⁵')
   assert.equal(tuningPitches(preset).at(-1).name, 'B♯')
 })
 
-test('derived pitches hide grid dimensions and mark exact off-grid ratio dimensions', () => {
+test('derived pitches show the reduced tonic-relative prime limit on and off grid', () => {
   const preset = { ...tuning, tuningSystem: 'preset', pitchMode: 'ionian', pitchNames: [] }
   const root = { id: 'c', frequency: tonic }
   const child = (id, parent, n, d, direction = 'up') => ({ id, parentId: parent.id, frequency: parent.frequency * (direction === 'up' ? n / d : d / n), ratio: { numerator: n, denominator: d, direction } })
@@ -56,8 +60,8 @@ test('derived pitches hide grid dimensions and mark exact off-grid ratio dimensi
   assert.equal(tuningNoteName(d5, notes, preset), 'D4⁵')
   assert.equal(tuningNoteName(highD, notes, preset), 'D5⁵')
   assert.equal(tuningNoteName(chainedD, notes, preset), 'D4⁵')
-  assert.equal(tuningNoteName(e, notes, preset), 'E4')
-  assert.equal(tuningNoteName(pythE, notes, preset), 'E4³')
+  assert.equal(tuningNoteName(e, notes, preset), 'E4⁵')
+  assert.equal(tuningNoteName(pythE, notes, preset), 'E4')
   const custom = { ...tuning, tuningIntervals: [{ numerator: 10, denominator: 9, name: 'D' }] }
   assert.equal(tuningNoteName(d5, notes, custom), 'D4')
   const renamed = { ...preset, pitchNames: ['', '', 'Re'] }
@@ -75,7 +79,225 @@ test('A 19edo uses compact names and preserves the original seventh spelling aft
   const notes = new Map([[root.id, root], [seventh.id, seventh]])
   assert.equal(tuningFrequencyName(440, edo), 'A4')
   assert.equal(tuningFrequencyName(261.625565, edo), 'C4')
-  assert.equal(tuningNoteName(seventh, notes, edo, projected), 'G4⁷')
+  assert.equal(tuningNoteName(seventh, notes, edo, projected), 'G5⁷')
+})
+
+test('exact FJS fifths distinguish chromatic alterations and preserve double accidentals', () => {
+  for (const [n, d, fromC, fromA] of [
+    [16, 15, 'D♭', 'B♭'], [25, 24, 'C♯', 'A♯'], [2187, 2048, 'C♯', 'A♯'],
+    [45, 32, 'F♯', 'D♯'], [64, 45, 'G♭', 'E♭'], [7, 5, 'G♭', 'E♭'],
+    [7, 4, 'B♭', 'G'], [11, 9, 'E♭', 'C'], [13, 8, 'A♭', 'F'],
+    [17, 16, 'D♭', 'B♭'], [19, 16, 'E♭', 'C'], [23, 16, 'F♯', 'D♯'],
+    [29, 16, 'B♭', 'G'], [31, 16, 'B', 'G♯'], [59, 32, 'B', 'G♯']
+  ]) {
+    assert.equal(rationalSpelling(0, n, d), fromC)
+    assert.equal(rationalSpelling(9, n, d), fromA)
+    assert.equal(customPitchName(0, { numerator: n, denominator: d }, 'ratio'), fromC)
+  }
+  assert.equal(rationalSpelling(4, 2187, 2048), 'E♯')
+  assert.equal(rationalSpelling(4, 256, 243), 'F')
+  assert.equal(rationalSpelling(5, 3, 2, 'down'), 'B♭')
+  assert.deepEqual([6, -2, 12, -7, 13, -9, 20, -16].map(spellingForFifths),
+    ['F♯', 'B♭', 'B♯', 'C♭', 'F♯♯', 'B♭♭', 'F♯♯♯', 'B♭♭♭'])
+})
+
+test('modal offsets advance by letter while JI presets always spell the actual ratios', () => {
+  for (const [pitchTonic, expected] of [[9, 'B♭'], [4, 'F'], [11, 'C'], [6, 'G'], [1, 'D'], [0, 'D♭']]) {
+    assert.equal(pitchNameForOffset(pitchTonic, 1), expected)
+    assert.equal(customPitchName(pitchTonic, { cents: 100 }, 'cents'), expected)
+    for (const jiPreset of ['duodene', 'septimal-ji']) {
+      const pitches = tuningPitches({ ...tuning, pitchTonic, tuningSystem: 'preset', jiPreset })
+      assert.equal(pitches.find(p => p.source === '16/15').name, expected)
+    }
+  }
+  const preset = { ...tuning, tuningSystem: 'preset', pitchTonic: 1, pitchMode: 'ionian' }
+  assert.deepEqual(tuningPitches(preset).map(p => p.name), ['C♯', 'D♯', 'E♯', 'F♯', 'G♯', 'A♯', 'B♯'])
+  for (const [mode, offsets] of Object.entries(PITCH_MODES)) {
+    if (offsets.length !== 7) continue
+    assert.equal(offsets.map(offset => pitchNameForOffset(1, offset, mode)[0]).join(''), 'CDEFGAB')
+    const pythagorean = tuningPitches({ ...preset, pitchMode: mode, jiPreset: 'pythagorean' })
+    assert.equal(pythagorean.map(p => p.name[0]).join(''),
+      mode === 'locrian' ? 'CCEFFAB' : mode === 'phrygian' ? 'CCEFGAB' : 'CDEFGAB')
+  }
+  assert.equal(tuningPitches({ ...preset, pitchTonic: 9, pitchMode: 'chromatic' })[1].name, 'A♯')
+})
+
+function derive(parent, numerator, denominator, direction = 'up') {
+  return {
+    id: parent.id + ':child', parentId: parent.id, ratio: { numerator, denominator, direction },
+    frequency: parent.frequency * (direction === 'down' ? denominator / numerator : numerator / denominator)
+  }
+}
+
+test('derived notes use the target scientific octave and the reduced prime limit', () => {
+  const a = { ...tuning, pitchTonic: 9, tuningSystem: 'preset', jiPreset: 'duodene' }
+  const c = { ...a, pitchTonic: 0 }
+  for (const [scale, frequency, n, d, direction, expected] of [
+    [a, 352, 3, 2, 'down', 'B♭3⁵'], [{ ...a, jiPreset: 'septimal-ji' }, 352, 3, 2, 'down', 'B♭3⁵'],
+    [a, 352, 3, 2, 'up', 'C5⁵'], [a, 440, 5, 4, 'up', 'C♯5⁵'], [a, 440, 7, 4, 'up', 'G5⁷'],
+    [a, 440, 16, 15, 'up', 'B♭4⁵'], [a, 440, 25, 24, 'up', 'A♯4⁵'],
+    [{ ...c, jiPreset: 'pythagorean' }, tonic * 81 / 64, 9, 8, 'down', 'D4'],
+    [c, tonic * 3 / 2, 3, 2, 'down', 'C4'],
+    [c, tonic, 13, 8, 'up', 'A♭4¹³'], [c, tonic * 2, 13, 8, 'up', 'A♭5¹³'], [a, 440, 13, 8, 'up', 'F5¹³'],
+    [c, tonic, 17, 16, 'up', 'D♭4¹⁷'], [a, 440, 17, 16, 'up', 'B♭4¹⁷'],
+    [c, tonic, 19, 16, 'up', 'E♭4¹⁹'], [a, 440, 19, 16, 'up', 'C5¹⁹'],
+    [c, tonic * 4 / 3, 7, 5, 'up', 'C♭5⁷'], [tuning, tonic, 5, 4, 'up', '自定三度4']
+  ]) {
+    const root = { id: 'root', frequency }
+    assert.equal(tuningNoteName(derive(root, n, d, direction), new Map([[root.id, root]]), scale), expected)
+  }
+})
+
+test('exact 25/24 keeps its spelling on a cents grid, including detached and cyclic notes', () => {
+  const root = { id: 'c', frequency: tonic }
+  const sharp = derive(root, 25, 24)
+  const notes = new Map([[root.id, root]])
+  const grid = { ...tuning, tuningSystem: 'cents', tuningIntervals: [{ cents: 1200 * Math.log2(25 / 24) }] }
+  assert.equal(tuningFrequencyName(sharp.frequency, grid), 'C♯4⁵')
+  assert.equal(tuningNoteName(sharp, notes, grid), 'C♯4⁵')
+  assert.deepEqual(spelledNotePitch(sharp, notes, grid), { step: 'C', accidental: 1, octave: 4 })
+  assert.equal(tuningNoteName(sharp, new Map(), grid), 'C♯4⁵')
+  const cycle = new Map([[root.id, { ...root, parentId: sharp.id, ratio: sharp.ratio }], [sharp.id, sharp]])
+  assert.equal(tuningNoteName(sharp, cycle, grid), 'C♯4⁵')
+  const renamed = { ...grid, tuningIntervals: [{ ...grid.tuningIntervals[0], name: ' Re ' }] }
+  assert.equal(tuningNoteName(sharp, notes, renamed), 'Re4')
+  assert.deepEqual(spelledNotePitch(sharp, notes, renamed), { step: 'C', accidental: 1, octave: 4 })
+})
+
+test('long chains retain every accidental and the algebraic octave', () => {
+  const scale = { ...tuning, tuningIntervals: [] }
+  for (const direction of ['up', 'down']) {
+    let parent = { id: 'c', frequency: tonic }
+    const notes = new Map()
+    for (let i = 1; i <= 36; i++) {
+      notes.set(parent.id, parent)
+      const next = derive(parent, 3, 2, direction)
+      parent = next.frequency >= 2 * tonic || next.frequency < tonic ? derive(parent, 3, 4, direction) : next
+      if (direction === 'up' && i === 19) assert.equal(tuningNoteName(parent, notes, scale), 'B♯♯3')
+      if (direction === 'down' && i === 14) assert.equal(tuningNoteName(parent, notes, scale), 'C♭♭5')
+    }
+    assert.equal(tuningNoteName(parent, notes, scale), direction === 'up' ? 'G♯♯♯♯♯3' : 'F♭♭♭♭♭5')
+  }
+})
+
+describe('FJS rank-2 spelling', () => {
+  const c = { ...tuning, referenceHz: 256, tuningIntervals: [] }
+  const root = { id: 'c', frequency: 256 }
+  const byRoot = new Map([[root.id, root]])
+
+  // Recover (a, g) independently from the same public spelling consumed by MusicXML.
+  function vector(note, notes = byRoot, scale = c) {
+    const { step, accidental, octave } = spelledNotePitch(note, notes, scale)
+    const i = 'CDEFGAB'.indexOf(step)
+    return [octave + [0, -3, -6, 2, -1, -4, -7][i] - 11 * accidental,
+      [0, 2, 4, -1, 1, 3, 5][i] + 7 * accidental]
+  }
+  const delta = ([a, g], [b, h]) => [a - b, g - h]
+  const phi = (n, d) => delta(vector(derive(root, n, d)), vector(root))
+
+  test('master algorithm picks the first admissible fifth, including primes beyond the table', () => {
+    const tolerance = Math.log2(65 / 63)
+    for (const [p, a, g] of [
+      [2, 1, 0], [3, 0, 1], [5, -4, 4], [7, 6, -2], [11, 5, -1], [13, 10, -4],
+      [17, 12, -5], [19, 9, -3], [23, -5, 6], [29, 8, -2], [31, -3, 5],
+      [37, 2, 2], [41, -1, 4], [157, 20, -8]
+    ]) {
+      assert.deepEqual(phi(p, 1), [a, g], String(p))
+      assert.ok(Math.abs(Math.log2(p / (2 ** a * 3 ** g))) < tolerance)
+      for (let k = -Math.abs(g); k <= Math.abs(g); k++) {
+        if (k === g || (k === -g && g > 0)) continue
+        const position = Math.log2(p / 3 ** k)
+        assert.ok(Math.abs(position - Math.round(position)) >= tolerance)
+      }
+    }
+  })
+
+  test('formal commas vanish in both coordinates through 20 successive applications', () => {
+    for (const [n, d] of [[81, 80], [64, 63], [33, 32], [1053, 1024], [4131, 4096], [513, 512]]) {
+      assert.deepEqual(phi(n, d), [0, 0])
+      const notes = new Map(byRoot)
+      let current = root
+      for (let i = 1; i <= 20; i++) {
+        current = derive(current, n, d)
+        notes.set(current.id, current)
+        assert.deepEqual(spelledNotePitch(current, notes, c), { step: 'C', accidental: 0, octave: 4 })
+        assert.equal(current.frequency, notes.get(current.parentId).frequency * (n / d))
+      }
+    }
+  })
+
+  test('independent rounded notes recover the same interval and prime cancellation as a connected chain', () => {
+    const a = { ...c, pitchTonic: 9, referenceHz: 440 }
+    const f = { id: 'f', frequency: 352 }, flat = { id: 'flat', frequency: 234.667 }
+    const notes = new Map([[f.id, f], [flat.id, flat]])
+    assert.equal(tuningNoteName(f, notes, a), 'F4⁵')
+    assert.equal(tuningNoteName(flat, notes, a), 'B♭3⁵')
+    assert.deepEqual(delta(vector(flat, notes, a), vector(f, notes, a)), phi(2, 3))
+    assert.deepEqual(vector(flat, notes, a), vector(derive(f, 3, 2, 'down'), notes, a))
+    assert.equal(tuningNoteName(derive(f, 5, 4), notes, a), 'A4')
+    assert.equal(tuningNoteName(derive(flat, 15, 8), notes, a), 'A4')
+  })
+
+  test('all pairwise intervals agree across independent roots, separate chains and transpositions', () => {
+    const ratios = [[1, 1], [5, 4], [7, 4], [17, 16], [19, 16], [3125, 2048], [2048, 3125]]
+    const notes = new Map()
+    const chord = ratios.map(([n, d], i) => {
+      const base = { id: String(i), frequency: root.frequency * n / d }
+      const note = i < 5 ? base : derive({ ...root, id: base.id }, n, d)
+      if (note.parentId) notes.set(note.parentId, { ...root, id: base.id })
+      notes.set(note.id, note)
+      return note
+    })
+    const before = chord.map(note => vector(note, notes))
+    for (const [n, d] of [[3, 2], [5, 4], [7, 4], [17, 16]]) {
+      const after = chord.map(note => vector(derive(note, n, d), notes))
+      for (const [i, [x, y]] of ratios.entries()) {
+        assert.deepEqual(delta(after[i], before[i]), phi(n, d))
+        for (const [j, [u, v]] of ratios.entries()) {
+          const interval = phi(x * v, y * u)
+          assert.deepEqual(delta(before[i], before[j]), interval)
+          assert.deepEqual(delta(after[i], after[j]), interval)
+        }
+      }
+    }
+  })
+
+  test('grid, detached and linked pitches use the reduced prime limit relative to the tonic', () => {
+    const grid = { ...c, tuningSystem: 'preset', jiPreset: 'duodene' }
+    for (const [n, d, expected] of [
+      [1, 1, 'C4'], [2, 1, 'C5'], [81, 64, 'E4'], [5, 4, 'E4⁵'], [7, 4, 'B♭4⁷'],
+      [16, 15, 'D♭4⁵'], [11, 8, 'F4¹¹'], [13, 8, 'A♭4¹³'], [17, 16, 'D♭4¹⁷'], [19, 16, 'E♭4¹⁹']
+    ]) {
+      const linked = derive(root, n, d)
+      assert.equal(tuningNoteName(linked, byRoot, grid), expected)
+      assert.equal(tuningNoteName({ id: 'free', frequency: linked.frequency }, byRoot, grid), expected)
+      assert.equal(tuningFrequencyName(linked.frequency, c), expected)
+    }
+    const named = { ...grid, pitchNames: ['', '', '', '', '自定三度'] }
+    assert.equal(tuningNoteName(derive(root, 5, 4), byRoot, named), '自定三度4')
+  })
+
+  test('smooth recovery respects the cents, size and prime bounds and leaves irrational roots alone', () => {
+    const name = ratio => tuningFrequencyName(root.frequency * ratio, c)
+    assert.equal(name(5 / 4 * 2 ** (.019 / 1200)), 'E4⁵')
+    assert.equal(name(5 / 4 * 2 ** (.021 / 1200)), 'E4')
+    assert.equal(name(37 / 32), 'E♭4')
+    assert.equal(name(275 / 256), 'D♭4')
+    assert.equal(name(256 / 225), 'E♭♭4⁵')
+    for (const edo of [12, 19]) {
+      const scale = { ...c, tuningSystem: 'edo', tuningEdo: edo }
+      for (let i = 1; i < edo; i++) {
+        const frequency = root.frequency * 2 ** (i / edo)
+        assert.doesNotMatch(tuningFrequencyName(frequency, scale), /[⁰¹²³⁴⁵⁶⁷⁸⁹]/)
+      }
+    }
+    const irrational = { id: 'free', frequency: root.frequency * 2 ** (4 / 12) }
+    const third = derive(irrational, 5, 4)
+    const notes = new Map([[irrational.id, irrational], [third.id, third]])
+    assert.equal(tuningNoteName(irrational, notes, c), 'E4')
+    assert.equal(tuningNoteName(third, notes, c), 'G♯4⁵')
+    assert.equal(tuningNoteName(derive(third, 81, 80), notes, c), 'G♯4')
+  })
 })
 
 test('all sourced chords have correct prime limit and exact atomic voices', () => {
@@ -112,4 +334,202 @@ test('MIDI export preserves SF2 percussion keys on channel 10', () => {
   const project = { name: 'test', bpm: 120, signature: '4/4', tracks: [{ type: 'drum', instrument: {}, notes: [{ drumId: 'midi-81', beat: 0, duration: 1, velocity: .8, frequency: 440 }] }] }
   const bytes = exportMidi(project)
   assert.ok(bytes.some((value, index) => value === 0x99 && bytes[index + 1] === 81))
+})
+
+test('interval quality markers follow highest-prime numerator/denominator rules and map perfect to major', () => {
+  // Unison 1/1 has no prime factors and is always omitted.
+  assert.equal(fjsIntervalQuality({ numerator: 1, denominator: 1 }), 'perfect')
+  assert.equal(intervalQualityMarker({ numerator: 1, denominator: 1 }), null)
+
+  // Highest prime in numerator with perfect / major / minor quality -> omit marker.
+  for (const [numerator, denominator] of [
+    [2, 1], [3, 2], [9, 8], [81, 64], [5, 4], [5, 3], [10, 9], [15, 8],
+    [7, 4], [7, 6], [11, 8], [11, 9], [13, 8], [17, 16], [19, 16], [10, 8]
+  ]) {
+    assert.equal(isOtonalInterval({ numerator, denominator }), true, `${numerator}/${denominator} should be otonal`)
+    assert.equal(intervalQualityMarker({ numerator, denominator }), null, `${numerator}/${denominator} should omit marker`)
+  }
+
+  // Highest prime in numerator with augmented / diminished quality -> mark as augmented / diminished.
+  for (const [numerator, denominator, expectedFifths, expectedQuality] of [
+    [25, 24, 7, 'augmented'],
+    [45, 32, 6, 'augmented'],
+    [25, 16, 8, 'augmented'],
+    [729, 512, 6, 'augmented'],
+    [7, 5, -6, 'diminished'],
+    [22, 15, -6, 'diminished']
+  ]) {
+    assert.equal(isOtonalInterval({ numerator, denominator }), true, `${numerator}/${denominator} should be otonal`)
+    assert.equal(fjsIntervalFifths({ numerator, denominator }), expectedFifths, `${numerator}/${denominator} fifths`)
+    assert.equal(fjsIntervalQuality({ numerator, denominator }), expectedQuality, `${numerator}/${denominator} quality`)
+    assert.equal(intervalQualityMarker({ numerator, denominator }), expectedQuality, `${numerator}/${denominator} marker`)
+    assert.equal(intervalQualityMarker({ numerator: denominator, denominator: numerator }), expectedQuality, `${denominator}/${numerator} inverted`)
+  }
+
+  // Highest prime in denominator with perfect quality -> marked as major.
+  for (const [numerator, denominator] of [[4, 3], [16, 11], [14, 11], [27, 20], [32, 21], [81, 80], [64, 63]]) {
+    assert.equal(isOtonalInterval({ numerator, denominator }), false, `${numerator}/${denominator} should have highest prime in denominator`)
+    assert.equal(fjsIntervalQuality({ numerator, denominator }), 'perfect', `${numerator}/${denominator} should be perfect`)
+    assert.equal(intervalQualityMarker({ numerator, denominator }), 'major', `${numerator}/${denominator} should mark perfect as major`)
+    assert.equal(intervalQualityMarker({ numerator: denominator, denominator: numerator }), 'major', `${denominator}/${numerator} inverted`)
+  }
+
+  // Highest prime in denominator with major / minor / augmented / diminished qualities -> matching marker.
+  for (const [numerator, denominator, expectedFifths, expectedQuality] of [
+    [6, 5, -3, 'minor'],
+    [8, 5, -4, 'minor'],
+    [9, 5, -2, 'minor'],
+    [16, 15, -5, 'minor'],
+    [32, 27, -3, 'minor'],
+    [16, 9, -2, 'minor'],
+    [256, 243, -5, 'minor'],
+    [9, 7, 4, 'major'],
+    [8, 7, 2, 'major'],
+    [12, 7, 3, 'major'],
+    [12, 11, 2, 'major'],
+    [27, 22, 4, 'major'],
+    [16, 13, 4, 'major'],
+    [32, 17, 5, 'major'],
+    [32, 19, 3, 'major'],
+    [10, 7, 6, 'augmented'],
+    [15, 11, 6, 'augmented'],
+    [18, 13, 6, 'augmented'],
+    [20, 13, 8, 'augmented'],
+    [64, 45, -6, 'diminished'],
+    [36, 25, -6, 'diminished'],
+    [32, 25, -8, 'diminished'],
+    [48, 25, -7, 'diminished'],
+    [128, 125, -12, 'diminished'],
+    [1024, 729, -6, 'diminished']
+  ]) {
+    assert.equal(isOtonalInterval({ numerator, denominator }), false, `${numerator}/${denominator} should be non-otonal`)
+    assert.equal(fjsIntervalFifths({ numerator, denominator }), expectedFifths, `${numerator}/${denominator} fifths`)
+    assert.equal(fjsIntervalQuality({ numerator, denominator }), expectedQuality, `${numerator}/${denominator} quality`)
+    assert.equal(intervalQualityMarker({ numerator, denominator }), expectedQuality, `${numerator}/${denominator} marker`)
+    // Direction-independent / inverted ratio representation produces the same interval marker.
+    assert.equal(intervalQualityMarker({ numerator: denominator, denominator: numerator }), expectedQuality, `${denominator}/${numerator} inverted`)
+  }
+})
+
+test('swing warps eighth and sixteenth subdivisions monotonically without legato overlap', () => {
+  const off = { swingEnabled: false, swingAmount: 67 }
+  assert.equal(swungBeat(0.5, off), 0.5)
+
+  // Default 1/8 swing: downbeats fixed, off-beat eighths delayed (50% -> 0.625, 100% -> 0.75)
+  const eighth50 = { swingEnabled: true, swingAmount: 50 }
+  assert.equal(swungBeat(0, eighth50), 0)
+  assert.equal(swungBeat(0.5, eighth50), 0.625)
+  assert.equal(swungBeat(1, eighth50), 1)
+  assert.equal(swungBeat(1.5, eighth50), 1.625)
+
+  const eighth100 = { swingEnabled: true, swingAmount: 100 }
+  assert.equal(swungBeat(0.5, eighth100), 0.75)
+  const first = swungNoteRange(0, 0.5, eighth100)
+  const second = swungNoteRange(0.5, 0.5, eighth100)
+  assert.deepEqual(first, { start: 0, end: 0.75 })
+  assert.deepEqual(second, { start: 0.75, end: 1 })
+
+  // 1/16 swing: eighth grid stays fixed, odd sixteenths delayed
+  const sixteenth100 = { swingEnabled: true, swingAmount: 100, swingDivision: 'sixteenth' }
+  assert.equal(swungBeat(0, sixteenth100), 0)
+  assert.equal(swungBeat(0.25, sixteenth100), 0.375)
+  assert.equal(swungBeat(0.5, sixteenth100), 0.5)
+  assert.equal(swungBeat(0.75, sixteenth100), 0.875)
+  assert.deepEqual(swungNoteRange(0, 0.25, sixteenth100), { start: 0, end: 0.375 })
+  assert.deepEqual(swungNoteRange(0.25, 0.25, sixteenth100), { start: 0.375, end: 0.5 })
+
+  // Strictly monotonic across arbitrary sub-beat offsets
+  let prev = -1
+  for (let i = 0; i <= 40; i++) {
+    const next = swungBeat(i * 0.05, eighth100)
+    assert.ok(next > prev, `expected monotonic increase at step ${i}`)
+    prev = next
+  }
+
+  // Project codec preserves swingDivision
+  const saved = sanitizeProject({ version: 2, tracks: [], swingEnabled: true, swingAmount: 67, swingDivision: 'sixteenth' })
+  assert.equal(saved.swingDivision, 'sixteenth')
+})
+
+test('chord harmonic graph macro chains each voice to the note below it from the lowest root', () => {
+  const c4 = 261.625565
+  const tet = semitones => c4 * (2 ** (semitones / 12))
+  const makeNote = (id, beat, frequency, extra = {}) => ({
+    id, trackId: 't1', beat, duration: 1, frequency, velocity: 0.8, ...extra
+  })
+
+  // 12-TET C major triad -> C root, E = C * 5/4, G = E * 6/5 (= C * 3/2)
+  const cmajTrack = {
+    id: 't1', type: 'instrument',
+    notes: [makeNote('g', 0, tet(7)), makeNote('c', 0, tet(0)), makeNote('e', 0, tet(4))]
+  }
+  const cmajRes = buildChordHarmonicGraph(cmajTrack, new Set(['c', 'e', 'g']))
+  assert.deepEqual(cmajRes, { chordCount: 1, linkedCount: 2, rootIds: ['c'] })
+  const byId = Object.fromEntries(cmajTrack.notes.map(note => [note.id, note]))
+  assert.equal(byId.c.parentId, undefined)
+  assert.equal(byId.c.ratio, undefined)
+  assert.equal(byId.e.parentId, 'c')
+  assert.deepEqual(byId.e.ratio, { numerator: 5, denominator: 4, direction: 'up' })
+  assert.equal(byId.g.parentId, 'e')
+  assert.deepEqual(byId.g.ratio, { numerator: 6, denominator: 5, direction: 'up' })
+  assert.ok(Math.abs(byId.e.frequency - c4 * 5 / 4) < 1e-6)
+  assert.ok(Math.abs(byId.g.frequency - c4 * 3 / 2) < 1e-6)
+
+  // 12-TET C minor 7th -> C -> 6/5 -> Eb -> 5/4 -> G -> 6/5 -> Bb
+  const cmin7Track = {
+    id: 't1', type: 'instrument',
+    notes: [makeNote('c', 0, tet(0)), makeNote('eb', 0, tet(3)), makeNote('g', 0, tet(7)), makeNote('bb', 0, tet(10))]
+  }
+  buildChordHarmonicGraph(cmin7Track, new Set(['c', 'eb', 'g', 'bb']))
+  const m7 = Object.fromEntries(cmin7Track.notes.map(note => [note.id, note]))
+  assert.deepEqual(m7.eb.ratio, { numerator: 6, denominator: 5, direction: 'up' })
+  assert.deepEqual(m7.g.ratio, { numerator: 5, denominator: 4, direction: 'up' })
+  assert.deepEqual(m7.bb.ratio, { numerator: 6, denominator: 5, direction: 'up' })
+  assert.equal(m7.bb.parentId, 'g')
+
+  // Open voicing C3 - G3 - E4 -> C3 -> 3/2 -> G3 -> 5/3 -> E4
+  assert.deepEqual(inferAdjacentIntervalRatio(tet(-12), tet(-5)), { numerator: 3, denominator: 2, direction: 'up' })
+  assert.deepEqual(inferAdjacentIntervalRatio(tet(-5), tet(4)), { numerator: 5, denominator: 3, direction: 'up' })
+
+  // Exact JI chords preserve 7-limit / 11-limit / Pythagorean ratios without collapsing to 5-limit
+  assert.deepEqual(inferAdjacentIntervalRatio(c4, c4 * 7 / 6), { numerator: 7, denominator: 6, direction: 'up' })
+  assert.deepEqual(inferAdjacentIntervalRatio(c4 * 7 / 6, c4 * 3 / 2), { numerator: 9, denominator: 7, direction: 'up' })
+  assert.deepEqual(inferAdjacentIntervalRatio(c4 * 9 / 8, c4 * 4 / 3), { numerator: 32, denominator: 27, direction: 'up' })
+  assert.deepEqual(inferAdjacentIntervalRatio(c4 * 11 / 8, c4 * 7 / 4), { numerator: 14, denominator: 11, direction: 'up' })
+
+  // Multiple non-overlapping chords selected together group separately; existing reversed links break cleanly and update external descendants
+  const multiTrack = {
+    id: 't1', type: 'instrument',
+    notes: [
+      makeNote('c1', 0, tet(0), { parentId: 'g1', ratio: { numerator: 3, denominator: 2, direction: 'down' } }),
+      makeNote('e1', 0, tet(4), { parentId: 'g1', ratio: { numerator: 6, denominator: 5, direction: 'down' } }),
+      makeNote('g1', 0, tet(7)),
+      makeNote('ext', 0, tet(11), { parentId: 'g1', ratio: { numerator: 5, denominator: 4, direction: 'up' } }),
+      makeNote('f2', 2, tet(5)),
+      makeNote('a2', 2, tet(9)),
+      makeNote('c3', 2, tet(12))
+    ]
+  }
+  const multiRes = buildChordHarmonicGraph(multiTrack, new Set(['c1', 'e1', 'g1', 'f2', 'a2', 'c3']))
+  assert.deepEqual(multiRes, { chordCount: 2, linkedCount: 4, rootIds: ['c1', 'f2'] })
+  const multi = Object.fromEntries(multiTrack.notes.map(note => [note.id, note]))
+  assert.equal(multi.c1.parentId, undefined)
+  assert.equal(multi.e1.parentId, 'c1')
+  assert.equal(multi.g1.parentId, 'e1')
+  assert.ok(Math.abs(multi.ext.frequency - c4 * 15 / 8) < 1e-6)
+  assert.equal(multi.f2.parentId, undefined)
+  assert.equal(multi.a2.parentId, 'f2')
+  assert.deepEqual(multi.a2.ratio, { numerator: 5, denominator: 4, direction: 'up' })
+  assert.equal(multi.c3.parentId, 'a2')
+  assert.deepEqual(multi.c3.ratio, { numerator: 6, denominator: 5, direction: 'up' })
+
+  // Arpeggiated / non-overlapping chord falls back to chaining all selected notes
+  const arpTrack = {
+    id: 't1', type: 'instrument',
+    notes: [makeNote('a', 0, tet(0)), makeNote('b', 1, tet(4)), makeNote('c', 2, tet(7))]
+  }
+  const arpRes = buildChordHarmonicGraph(arpTrack, new Set(['a', 'b', 'c']))
+  assert.deepEqual(arpRes, { chordCount: 1, linkedCount: 2, rootIds: ['a'] })
+  assert.equal(arpTrack.notes[1].parentId, 'a')
+  assert.equal(arpTrack.notes[2].parentId, 'b')
 })

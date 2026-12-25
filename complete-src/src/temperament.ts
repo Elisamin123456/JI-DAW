@@ -34,9 +34,10 @@ export function wellTemperamentCents(preset: WellTemperament): number[] {
 
 export function wellTemperamentGrid(tonic: number, preset: WellTemperament = 'werckmeister-iii') {
   const scale = wellTemperamentCents(preset)
+  const logTonic = Math.log2(tonic)
   return {
     nearestKey(frequency: number): number {
-      const position = octave * Math.log2(frequency / tonic)
+      const position = octave * (Math.log2(frequency) - logTonic)
       let key = 0, distance = Infinity
       for (const [pc, cents] of scale.entries()) {
         const cycle = Math.round((position - cents) / octave)
@@ -51,7 +52,8 @@ export function wellTemperamentGrid(tonic: number, preset: WellTemperament = 'we
     frequencyAt(key: number): number {
       const cycle = Math.floor(key / scale.length)
       const pc = key - cycle * scale.length
-      return tonic * 2 ** (cycle + scale[pc] / octave)
+      const direct = tonic * 2 ** (cycle + scale[pc] / octave)
+      return direct > 0 && Number.isFinite(direct) ? direct : 2 ** (logTonic + cycle + scale[pc] / octave)
     }
   }
 }
@@ -90,19 +92,19 @@ export function temperedRatioCents(ratio: RatioSpec, primes: ReadonlyMap<number,
   return ratio.direction === 'down' ? -interval : interval
 }
 
-export function regularScaleIntervals(temperament: RegularTemperament): TuningInterval[] {
+export function regularScaleIntervals(temperament: RegularTemperament): Array<TuningInterval & { fifths: number }> {
   const { steps, fifthCents } = temperament
   const lowFifth = steps === 7 ? -1 : -Math.floor((steps - 1) / 2)
   const thirdRadius = temperament.preset === 'marvel' ? 1 : 0
   const thirdCents = temperament.preset === 'marvel' ? temperament.thirdCents : 0
-  const positions = new Map<number, number>()
+  const positions = new Map<number, { cents: number; fifths: number }>()
   for (let third = -thirdRadius; third <= thirdRadius; third++) {
     for (let fifth = lowFifth; fifth < lowFifth + steps; fifth++) {
       const offset = fifth * fifthCents + third * thirdCents
       const position = ((offset % octave) + octave) % octave
       const key = Math.round(position * 1e8)
-      if (key > 0 && key < octave * 1e8) positions.set(key, position)
+      if (key > 0 && key < octave * 1e8) positions.set(key, { cents: position, fifths: fifth + 4 * third })
     }
   }
-  return [...positions.values()].sort((a, b) => a - b).map(cents => ({ cents }))
+  return [...positions.values()].sort((a, b) => a.cents - b.cents)
 }

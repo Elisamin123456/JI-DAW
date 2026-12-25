@@ -1,6 +1,6 @@
 import type { InstrumentState, JiNote, JiProject, Track } from './types'
 import { drumVoiceForNote } from './drums'
-import { meter, swungBeat } from './timing'
+import { meter, swungNoteRange } from './timing'
 
 import { createMtsSingleNoteTuning } from './midi'
 
@@ -63,9 +63,9 @@ function patchEvents(events: MidiEvent[], channel: number, instrument: Instrumen
 function exportNotes(track: Track, project: JiProject): ExportNote[] {
   return track.notes.filter(note => !note.muted && !note.ghost && (track.type === 'drum' || (Number.isFinite(note.frequency) && note.frequency > 0)))
     .map(note => {
-      const beat = swungBeat(note.beat, project)
-      const start = Math.max(0, Math.round(beat * PPQN))
-      return { note, start, end: Math.max(start + 1, Math.round((beat + note.duration) * PPQN)) }
+      const swung = swungNoteRange(note.beat, note.duration, project)
+      const start = Math.max(0, Math.round(swung.start * PPQN))
+      return { note, start, end: Math.max(start + 1, Math.round(swung.end * PPQN)) }
     }).sort((a, b) => a.start - b.start)
 }
 

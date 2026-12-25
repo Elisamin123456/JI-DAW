@@ -1,6 +1,6 @@
 import { createSF2Player, type SF2Player, type SF2Program } from '@gwegash/sf2-player'
 import { scheduleSynthVoice } from './synth'
-import { swungBeat } from './timing'
+import { swungNoteRange } from './timing'
 import type { JiNote, JiProject, Track } from './types'
 
 export const BUILTIN_INSTRUMENTS = [
@@ -298,7 +298,7 @@ export class AudioEngine {
       .map(track => track.instrument.builtinId!))].map(id => this.ensureBuiltin(id)))
 
     const beatSeconds = 60 / project.bpm
-    const endBeat = Math.min(endLimit, Math.max(...playable.map(({ note }) => swungBeat(note.beat, project) + note.duration)))
+    const endBeat = Math.min(endLimit, Math.max(...playable.map(({ note }) => swungNoteRange(note.beat, note.duration, project).end)))
     const tailSeconds = 4
     const durationSeconds = endBeat * beatSeconds + tailSeconds
     if (durationSeconds > 20 * 60) throw new Error('MP3 导出暂不支持超过 20 分钟的工程')
@@ -327,7 +327,8 @@ export class AudioEngine {
     }
 
     for (const { track, note } of playable) {
-      const playedStart = Math.max(0, swungBeat(note.beat, project)), playedEnd = Math.min(endLimit, playedStart + note.duration)
+      const range = swungNoteRange(note.beat, note.duration, project)
+      const playedStart = Math.max(0, range.start), playedEnd = Math.min(endLimit, range.end)
       const start = playedStart * beatSeconds
       const duration = (playedEnd - playedStart) * beatSeconds
       if (duration <= 0) continue
@@ -371,7 +372,7 @@ export class AudioEngine {
       this.busFor(track).gain.gain.setValueAtTime(silent ? 0 : track.volume, startAt)
       if (silent) continue
       for (const note of track.notes) {
-        const playedStart = swungBeat(note.beat, project), playedEnd = playedStart + note.duration
+        const { start: playedStart, end: playedEnd } = swungNoteRange(note.beat, note.duration, project)
         const startsInWindow = playedStart >= fromBeat - 1e-7 && playedStart < windowEndBeat - 1e-7
         const overlapsStart = includeOverlaps && playedStart < fromBeat - 1e-7 && playedEnd > fromBeat + 1e-7
         if ((!startsInWindow && !overlapsStart) || playedEnd <= fromBeat || playedStart >= projectEndBeat) continue

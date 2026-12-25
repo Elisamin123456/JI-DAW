@@ -1,4 +1,4 @@
-import type { DrumVoiceId } from './types'
+import type { DrumVoiceId, JiNote, Track } from './types'
 
 export type DrumKitId = 'chip-drum-16' | 'fc-noise-8'
 export const DRUM_KITS: readonly { id: DrumKitId; name: string; description: string }[] = [
@@ -47,6 +47,14 @@ export function midiDrumVoice(midi: number, name?: string): DrumVoice {
 
 export function drumVoiceFromMidi(midi: number): DrumVoice {
   return DRUM_VOICES.reduce((best, voice) => Math.abs(voice.midi - midi) < Math.abs(best.midi - midi) ? voice : best)
+}
+
+/** Resolve a kit key without changing the saved melodic pitch. */
+export function drumVoiceForNote(track: Pick<Track, 'instrument'>, note: JiNote): DrumVoice {
+  if (track.instrument.kind !== 'sf2') return drumVoice(note.drumId)
+  const midi = note.drumId ? drumVoice(note.drumId).midi
+    : Math.min(127, Math.max(0, Math.round(69 + 12 * Math.log2(note.frequency / 440))))
+  return midiDrumVoice(midi)
 }
 
 const sampleCache = new WeakMap<BaseAudioContext, Map<string, AudioBuffer>>()
@@ -171,10 +179,10 @@ function drumSample(context: BaseAudioContext, voice: DrumVoice, kitId: DrumKitI
 
 export interface ScheduledDrumHit { source: AudioBufferSourceNode; gain: GainNode }
 
-export function scheduleDrumHit(context: BaseAudioContext, destination: AudioNode, id: DrumVoiceId | undefined, velocity: number, at: number, requestedKit?: string): ScheduledDrumHit {
+export function scheduleDrumHit(context: BaseAudioContext, destination: AudioNode, id: DrumVoiceId | undefined, velocity: number, at: number, requestedKit?: string, elapsed = 0): ScheduledDrumHit {
   const voice = drumVoice(id), kit = drumKit(requestedKit), source = context.createBufferSource(), gain = context.createGain()
   source.buffer = drumSample(context, voice, kit.id)
   gain.gain.setValueAtTime(Math.max(.0001, Math.min(1.25, velocity)) * (voice.id === 'snare' ? 2 : 1), at)
-  source.connect(gain); gain.connect(destination); source.start(at); source.stop(at + source.buffer.duration + .01)
+  source.connect(gain); gain.connect(destination); source.start(at, Math.min(elapsed, source.buffer.duration)); source.stop(at + Math.max(0, source.buffer.duration - elapsed) + .01)
   return { source, gain }
 }

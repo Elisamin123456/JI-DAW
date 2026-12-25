@@ -1,4 +1,5 @@
-import type { JiAnnotation, JiNote, InstrumentState, JiProject, Track } from './types'
+import { sanitizeTuningSettings } from './project-codec'
+import type { JiAnnotation, JiNote, InstrumentState, JiProject, Track, TuningSettings } from './types'
 
 export interface TrackCodePayload {
   version: 1
@@ -9,13 +10,16 @@ export interface TrackCodePayload {
     volume: number
     pan: number
     eq?: Track['eq']
+    compressor?: Track['compressor']
+    drive?: Track['drive']
+    delay?: Track['delay']
     reverb?: Track['reverb']
     drumVolumes?: Track['drumVolumes']
     instrument: InstrumentState
     notes: JiNote[]
     annotations: JiAnnotation[]
   }
-  context: Pick<JiProject, 'bpm' | 'signature' | 'snap' | 'bars' | 'swingEnabled' | 'swingAmount' | 'pitchRatios' | 'pitchNames' | 'pitchMode' | 'pitchTonic' | 'tuningSystem' | 'tuningEdo' | 'harmonizeRatiosToEdo' | 'tuningIntervals'>
+  context: TuningSettings & Pick<JiProject, 'bpm' | 'signature' | 'snap' | 'bars' | 'swingEnabled' | 'swingAmount' | 'swingDivision' | 'pitchRatios' | 'pitchNames' | 'pitchMode' | 'pitchTonic' | 'tuningSystem' | 'tuningEdo' | 'harmonizeRatiosToEdo' | 'tuningIntervals' | 'scaleDefinitions'>
 }
 
 function base64Url(bytes: Uint8Array): string {
@@ -57,13 +61,16 @@ export async function encodeTrackCode(project: JiProject, track: Track): Promise
     version: 1,
     track: {
       type: track.type, name: track.name, color: track.color, volume: track.volume, pan: track.pan,
-      eq: track.eq, reverb: track.reverb, drumVolumes: track.drumVolumes,
+      eq: track.eq, compressor: track.compressor, drive: track.drive, delay: track.delay, reverb: track.reverb, drumVolumes: track.drumVolumes,
       instrument: portableInstrument(track.instrument),
       notes: track.notes.map(note => ({ ...note, ratio: note.ratio ? { ...note.ratio } : undefined })),
       annotations: track.annotations.map(annotation => ({ ...annotation }))
     },
     context: {
+      ...sanitizeTuningSettings(project),
+      scaleDefinitions: project.scaleDefinitions,
       bpm: project.bpm, signature: project.signature, snap: project.snap, bars: project.bars, swingEnabled: project.swingEnabled, swingAmount: project.swingAmount,
+      ...(project.swingDivision === 'sixteenth' ? { swingDivision: 'sixteenth' as const } : {}),
       pitchRatios: project.pitchRatios.map(ratio => [ratio[0], ratio[1]]), pitchNames: project.pitchNames?.slice(), pitchMode: project.pitchMode, pitchTonic: project.pitchTonic,
       tuningSystem: project.tuningSystem, tuningEdo: project.tuningEdo, harmonizeRatiosToEdo: project.harmonizeRatiosToEdo,
       tuningIntervals: project.tuningIntervals.map(interval => ({ ...interval }))

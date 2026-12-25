@@ -72,10 +72,12 @@ export interface JiProject {
   bars: number
   loop: boolean
   metronome: boolean
-  /** 是否在播放与导出时应用八分音符 Swing。 */
+  /** 是否在播放与导出时应用 Swing。 */
   swingEnabled: boolean
   /** Swing 强度：0 为直拍，100 为最强延迟。 */
   swingAmount: number
+  /** Swing 作用拍位：默认八分音符（1 拍周期），可选十六分音符（0.5 拍周期）。 */
+  swingDivision?: 'eighth' | 'sixteenth'
   /** 十二个半音相对所选主音的纯律比例，从主音到大七度排列。 */
   pitchRatios: Array<[number, number]>
   /** 决定十二音中哪些音参与音高吸附。 */
@@ -90,6 +92,8 @@ export interface JiProject {
   harmonizeRatiosToEdo: boolean
   /** 自由调律的音程列表；基音 1/1（或 0 步）始终隐含存在。 */
   tuningIntervals: TuningInterval[]
+  /** 保留完整版/桌面版的按小节调式定义，避免单轨 Web 往返保存丢失。 */
+  scaleDefinitions?: unknown[]
   tracks: Track[]
 }
 

@@ -3,10 +3,10 @@ import { DRUM_VOICES, drumVoice, drumVoiceForNote, midiDrumVoice, scheduleDrumHi
 import { sf2PercussionMaps } from './sf2-percussion'
 import { BUNDLED_SOUNDFONTS, type BundledSoundfontId } from './soundfonts'
 import { scheduleSynthVoice, synthPreset } from './synth'
-import { meter, meterPulses, projectBarsForContent, swungBeat } from './timing'
+import { meter, meterPulses, projectBarsForContent, swungNoteRange } from './timing'
 import { TimeIndex } from './viewport-index'
-import { createTrackBus, updateTrackBus, drumLevel, reverbSettings, type TrackBus } from './mixer'
-import type { AudioClip, JiNote, JiProject, Track } from './types'
+import { applyMasterBus, createTrackBus, drumLevel, masterSettings, trackTailSeconds, updateTrackBus, type TrackBus } from './mixer'
+import type { AudioClip, JiNote, JiProject, MasterSettings, Track } from './types'
 
 export function retainAudioClipSources(tracks: readonly Track[], ...caches: ReadonlyArray<Map<string, unknown>>): void {
   const referenced = new Set(tracks.flatMap(track => (track.audioClips ?? []).map(clip => clip.id)))
@@ -123,6 +123,12 @@ export class AudioEngine {
   private context: AudioContext | null = null
   private compressor: DynamicsCompressorNode | null = null
   private masterGain: GainNode | null = null
+  private masterAnalyserL: AnalyserNode | null = null
+  private masterAnalyserR: AnalyserNode | null = null
+  private masterMeterBufL: Float32Array<ArrayBuffer> | null = null
+  private masterMeterBufR: Float32Array<ArrayBuffer> | null = null
+  private currentBpm = 120
+  private currentMaster: MasterSettings = masterSettings({})
   private buses = new Map<string, TrackBus>()
   private drumBuses = new Map<string, Map<string, GainNode>>()
   private bundledBytes = new Map<BundledSoundfontId, Promise<Uint8Array>>()
@@ -151,15 +157,53 @@ export class AudioEngine {
       this.context = new AudioContext({ latencyHint: 'balanced' })
       this.compressor = this.context.createDynamicsCompressor()
       this.masterGain = this.context.createGain()
-      this.compressor.threshold.value = -14
-      this.compressor.knee.value = 12
-      this.compressor.ratio.value = 8
-      this.compressor.attack.value = 0.002
-      this.compressor.release.value = 0.16
-      this.masterGain.gain.value = .82
-      this.compressor.connect(this.masterGain); this.masterGain.connect(this.context.destination)
+      applyMasterBus(this.context, this.compressor, this.masterGain, this.currentMaster)
+      const splitter = this.context.createChannelSplitter(2)
+      this.masterAnalyserL = this.context.createAnalyser()
+      this.masterAnalyserR = this.context.createAnalyser()
+      this.masterAnalyserL.fftSize = 256; this.masterAnalyserR.fftSize = 256
+      this.masterAnalyserL.smoothingTimeConstant = .72; this.masterAnalyserR.smoothingTimeConstant = .72
+      this.masterMeterBufL = new Float32Array(new ArrayBuffer(256 * 4))
+      this.masterMeterBufR = new Float32Array(new ArrayBuffer(256 * 4))
+      this.compressor.connect(this.masterGain)
+      this.masterGain.connect(this.context.destination)
+      this.masterGain.connect(splitter)
+      splitter.connect(this.masterAnalyserL, 0)
+      splitter.connect(this.masterAnalyserR, 1)
     }
     return this.context
+  }
+
+  private samplePeak(analyser?: AnalyserNode | null, buffer?: Float32Array<ArrayBuffer> | null): number {
+    if (!analyser || !buffer) return 0
+    analyser.getFloatTimeDomainData(buffer)
+    let peak = 0
+    for (let i = 0; i < buffer.length; i++) {
+      const value = Math.abs(buffer[i])
+      if (value > peak) peak = value
+    }
+    return peak
+  }
+
+  readMeters(): {
+    tracks: Map<string, { peak: number; grDb: number }>
+    master: { left: number; right: number; grDb: number }
+  } {
+    const tracks = new Map<string, { peak: number; grDb: number }>()
+    for (const [id, bus] of this.buses) {
+      tracks.set(id, {
+        peak: this.samplePeak(bus.analyser, bus.meterBuffer),
+        grDb: bus.comp.reduction ?? 0
+      })
+    }
+    return {
+      tracks,
+      master: {
+        left: this.samplePeak(this.masterAnalyserL, this.masterMeterBufL),
+        right: this.samplePeak(this.masterAnalyserR, this.masterMeterBufR),
+        grDb: this.compressor?.reduction ?? 0
+      }
+    }
   }
 
   async resume(): Promise<void> {
@@ -171,7 +215,7 @@ export class AudioEngine {
     const context = this.getContext()
     let bus = this.buses.get(track.id)
     if (!bus) {
-      bus = createTrackBus(context, this.compressor!, track)
+      bus = createTrackBus(context, this.compressor!, track, this.currentBpm)
       this.buses.set(track.id, bus)
     }
     return bus
@@ -189,12 +233,16 @@ export class AudioEngine {
     return gain
   }
 
-  syncTracks(tracks: Track[]): void {
+  syncTracks(tracks: Track[], bpm = this.currentBpm, master?: MasterSettings): void {
+    this.currentBpm = bpm
+    if (master) this.currentMaster = masterSettings({ master })
+    const context = this.getContext()
+    if (this.compressor && this.masterGain) applyMasterBus(context, this.compressor, this.masterGain, this.currentMaster)
     const anySolo = tracks.some(track => track.solo)
     for (const track of tracks) {
       const font = this.fonts.get(track.id)
       if (track.instrument.kind === 'sf2' && font && font.player.program.index !== track.instrument.programIndex) font.player.selectProgram(track.instrument.programIndex)
-      updateTrackBus(this.getContext(), this.busFor(track), track, track.muted || (anySolo && !track.solo))
+      updateTrackBus(context, this.busFor(track), track, track.muted || (anySolo && !track.solo), this.currentBpm)
       for (const gains of [this.drumBuses.get(track.id), this.fonts.get(track.id)?.drums]) {
         for (const [id, gain] of gains ?? []) gain.gain.setTargetAtTime(drumLevel(track, drumVoice(id).id), this.getContext().currentTime, .008)
       }
@@ -471,8 +519,9 @@ export class AudioEngine {
     if (missingFonts.length) throw new Error(`缺少 SF2 音源：\n${missingFonts.map(track => `轨道「${track.name}」：${track.instrument.name} · ${track.instrument.programName || `预置 ${track.instrument.programIndex}`}`).join('\n')}\n请点击“重新定位 SF2”，选择音源文件后重试。`)
     const notes = tracks.flatMap(track => (track.type ?? 'instrument') === 'audio' ? [] : track.notes.flatMap(note => {
       if (note.muted || note.ghost || note.velocity <= 0) return []
-      const startBeat = Math.max(0, swungBeat(note.beat, project))
-      const endBeat = Math.min(endLimit, startBeat + note.duration)
+      const swung = swungNoteRange(note.beat, note.duration, project)
+      const startBeat = Math.max(0, swung.start)
+      const endBeat = Math.min(endLimit, swung.end)
       if (!Number.isFinite(startBeat) || !Number.isFinite(endBeat) || endBeat <= startBeat) return []
       if (track.type !== 'drum' && (!Number.isFinite(note.frequency) || note.frequency <= 0)) throw new Error(`轨道「${track.name}」包含无效音高`)
       if (!Number.isFinite(note.velocity)) throw new Error(`轨道「${track.name}」包含无效力度`)
@@ -486,7 +535,7 @@ export class AudioEngine {
         release = font.player.releaseSeconds(Math.max(0, Math.min(127, Math.round(midi))), sf2Velocity(note.velocity))
       }
       const start = startBeat * beatSeconds, end = endBeat * beatSeconds
-      return [{ track, note, midi, start, end, audibleEnd: (track.type === 'drum' && track.instrument.kind !== 'sf2' ? start : end) + release + (reverbSettings(track).mix ? reverbSettings(track).decay : 0) }]
+      return [{ track, note, midi, start, end, audibleEnd: (track.type === 'drum' && track.instrument.kind !== 'sf2' ? start : end) + release + trackTailSeconds(track, project.bpm) }]
     })).sort((a, b) => a.start - b.start)
     const clips = tracks.flatMap(track => (track.type ?? 'instrument') !== 'audio' ? [] : (track.audioClips ?? []).flatMap(clip => {
       if (clip.beat >= endLimit) return []
@@ -500,8 +549,9 @@ export class AudioEngine {
     }))
     if (!notes.length && !clips.length) throw new Error('工程中没有可导出的音频内容')
     const contentEnd = Math.max(notes.reduce((end, item) => Math.max(end, item.end), 0), clips.reduce((end, item) => Math.max(end, item.end), 0))
-    const audibleEnd = Math.max(notes.reduce((end, item) => Math.max(end, item.audibleEnd), 0), clips.reduce((end, item) => Math.max(end, item.end + (reverbSettings(item.track).mix ? reverbSettings(item.track).decay : 0)), 0))
-    const durationSeconds = Math.min(contentEnd + 8, audibleEnd + .2)
+    const audibleEnd = Math.max(notes.reduce((end, item) => Math.max(end, item.audibleEnd), 0), clips.reduce((end, item) => Math.max(end, item.end + trackTailSeconds(item.track, project.bpm)), 0))
+    const maxTail = tracks.reduce((seconds, track) => Math.max(seconds, trackTailSeconds(track, project.bpm)), 0)
+    const durationSeconds = Math.min(contentEnd + Math.max(8, maxTail + 1), audibleEnd + .2)
     // The limit applies to project content. Keep its bounded release/reverb tail.
     if (contentEnd > 20 * 60 && durationSeconds > 20 * 60) throw new Error('MP3 导出暂不支持超过 20 分钟的工程')
     const totalFrames = Math.ceil(durationSeconds * sampleRate)
@@ -528,7 +578,7 @@ export class AudioEngine {
       }
       const chunkFrames = CHUNK_SECONDS * sampleRate
       const blendFrames = Math.ceil(BOUNDARY_BLEND_SECONDS * sampleRate)
-      const reverbTail = tracks.reduce((seconds, track) => Math.max(seconds, reverbSettings(track).mix ? reverbSettings(track).decay : 0), 0)
+      const reverbTail = tracks.reduce((seconds, track) => Math.max(seconds, trackTailSeconds(track, project.bpm)), 0)
       const noteTimes = new TimeIndex(notes, item => item.start, item => item.audibleEnd)
       let previousTail: Float32Array[] | undefined
       for (let completedFrames = 0; completedFrames < totalFrames; completedFrames += chunkFrames) {
@@ -547,7 +597,7 @@ export class AudioEngine {
         const renderStartFrame = Math.floor(Math.max(earliest, onsetFrame) / RENDER_QUANTUM) * RENDER_QUANTUM
         const renderStart = renderStartFrame / sampleRate
         onStatus?.(`渲染第 ${Math.floor(completedFrames / chunkFrames) + 1} / ${Math.ceil(totalFrames / chunkFrames)} 段`)
-        const buffer = await this.renderSection(tracks, selected, clips, banks, renderStart, renderEndFrame / sampleRate, sampleRate, signal, seconds => {
+        const buffer = await this.renderSection(tracks, selected, clips, banks, renderStart, renderEndFrame / sampleRate, sampleRate, project.bpm, masterSettings(project), signal, seconds => {
           onProgress?.(Math.max(completedFrames, Math.min(endFrame, (renderStart + seconds) * sampleRate)) / totalFrames)
         })
         signal?.throwIfAborted()
@@ -572,12 +622,11 @@ export class AudioEngine {
     notes: Array<{ track: Track; note: JiNote; midi: number; start: number; end: number }>,
     clips: Array<{ track: Track; clip: AudioClip; buffer: AudioBuffer; sourceOffset: number; start: number; end: number }>,
     banks: Map<string, ExactSF2Player>,
-    renderStart: number, renderEnd: number, sampleRate: number, signal?: AbortSignal, onTime?: (seconds: number) => void
+    renderStart: number, renderEnd: number, sampleRate: number, bpm: number, master: MasterSettings, signal?: AbortSignal, onTime?: (seconds: number) => void
   ): Promise<AudioBuffer> {
     const context = new OfflineAudioContext(2, Math.round((renderEnd - renderStart) * sampleRate), sampleRate)
     const compressor = context.createDynamicsCompressor(), masterGain = context.createGain()
-    compressor.threshold.value = -14; compressor.knee.value = 12; compressor.ratio.value = 8
-    compressor.attack.value = .002; compressor.release.value = .16; masterGain.gain.value = .82
+    applyMasterBus(context, compressor, masterGain, master)
     compressor.connect(masterGain); masterGain.connect(context.destination)
     const buses = new Map<string, GainNode>(), fonts = new Map<string, ExactSF2Player>()
     const sources: AudioScheduledSourceNode[] = []
@@ -590,7 +639,7 @@ export class AudioEngine {
       for (const track of tracks) {
         signal?.throwIfAborted()
         if (!notes.some(item => item.track.id === track.id) && !clips.some(item => item.track.id === track.id && item.end > renderStart && item.start < renderEnd)) continue
-        const bus = createTrackBus(context, compressor, track)
+        const bus = createTrackBus(context, compressor, track, bpm)
         const gain = bus.input
         buses.set(track.id, gain); nodes.push(...bus.nodes)
         const bank = banks.get(track.id)
@@ -684,8 +733,8 @@ export class AudioEngine {
         }
       } else {
         for (const note of track.notes) {
-          const start = swungBeat(note.beat, project)
-          events.push({ track, note, start, end: start + note.duration })
+          const { start, end } = swungNoteRange(note.beat, note.duration, project)
+          events.push({ track, note, start, end })
         }
       }
     }
@@ -754,7 +803,7 @@ export class AudioEngine {
     if (generation !== this.playbackGeneration) return
     const bars = projectBarsForContent(project, project.bars, clip => this.audioBuffers.get(clip.id)?.duration ?? clip.sourceDuration)
     this.project = bars === project.bars ? project : { ...project, bars }
-    this.syncTracks(project.tracks)
+    this.syncTracks(project.tracks, project.bpm, masterSettings(project))
     this.onPosition = onPosition
     this.onEnded = onEnded
     this.playStartBeat = fromBeat
@@ -800,7 +849,7 @@ export class AudioEngine {
   async audition(track: Track, note: JiNote): Promise<void> {
     await this.resume()
     if ((track.type ?? 'instrument') === 'instrument' && track.instrument.kind === 'builtin' && track.instrument.builtinId) await this.ensureBuiltin(track.instrument.builtinId).catch(() => undefined)
-    updateTrackBus(this.getContext(), this.busFor(track), track)
+    updateTrackBus(this.getContext(), this.busFor(track), track, false, this.currentBpm)
     this.noteOn(track, note, this.getContext().currentTime + 0.02, Math.min(note.duration * 60 / 120, 1.5))
   }
 }

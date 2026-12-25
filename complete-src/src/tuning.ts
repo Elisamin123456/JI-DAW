@@ -1,4 +1,4 @@
-import { primeFactors } from './ratio'
+import { normalizeRatio, primeFactors } from './ratio'
 import { defaultRegularTemperament, regularScaleIntervals, wellTemperamentCents } from './temperament'
 import type { JiNote, JiPreset, JiProject, KeyboardMapping, RatioSpec, TuningInterval, TuningSettings, TuningSystem } from './types'
 
@@ -13,18 +13,7 @@ export const PITCH_MODES: Record<string, number[]> = {
   'major-pentatonic': [0, 2, 4, 7, 9], 'minor-pentatonic': [0, 3, 5, 7, 10]
 }
 
-const TONIC_SPELLINGS = [
-  [0, 0], [0, 1], [1, 0], [2, -1], [2, 0], [3, 0],
-  [3, 1], [4, 0], [5, -1], [5, 0], [6, -1], [6, 0]
-] as const
-
-// 十二个位置分别写作：1、♯1、2、♭3、3、4、♯4、5、♭6、6、♭7、7。
-const RELATIVE_LETTER_STEPS = [0, 0, 1, 2, 2, 3, 3, 4, 5, 5, 6, 6] as const
 const MINOR_PROFILES = new Set(['dorian', 'phrygian', 'aeolian', 'locrian', 'minor-pentatonic'])
-const MODE_LETTER_OVERRIDES: Record<string, Partial<Record<number, number>>> = {
-  phrygian: { 1: 1 },
-  locrian: { 1: 1, 6: 4 }
-}
 
 export const LEGACY_PITCH_RATIOS: Fraction[] = [[1, 1], [16, 15], [9, 8], [6, 5], [5, 4], [4, 3], [45, 32], [3, 2], [8, 5], [5, 3], [9, 5], [15, 8]]
 
@@ -48,7 +37,7 @@ export function jiPresetIntervals(tuning: Pick<TuningSource, 'jiPreset' | 'pitch
     const ratio = ratios[index]
     if (!ratio) return []
     const [numerator, denominator] = ratio
-    const spelling = pitchNameForOffset(tuning.pitchTonic, index, tuning.pitchMode)
+    const spelling = rationalSpelling(tuning.pitchTonic, numerator, denominator)
     return [{ index, numerator, denominator, spelling, name: tuning.pitchNames?.[index]?.trim() || spelling }]
   })
 }
@@ -131,28 +120,169 @@ export function generateTwelveToneRatios(mode: string): Fraction[] {
 
 export interface PitchClassSpelling { letter: number; accidental: number }
 
+const LETTERS = ['C', 'D', 'E', 'F', 'G', 'A', 'B'] as const
+const NATURAL_FIFTHS = [0, 2, 4, -1, 1, 3, 5]
+const NATURAL_TWOS = [0, -3, -6, 2, -1, -4, -7]
+const FIFTH_LETTERS = [0, 4, 1, 5, 2, 6, 3]
+// Coordinates are exponents of 2 and 3 relative to C0.
+interface PitchVector { octaves: number; fifths: number }
+const FJS_TOLERANCE = Math.log2(65 / 63)
+const LOG_THREE = Math.log2(3)
+const primeVectors = new Map<number, PitchVector>([
+  [2, { octaves: 1, fifths: 0 }], [3, { octaves: 0, fifths: 1 }]
+])
+const mod = (value: number, period: number) => ((value % period) + period) % period
+const centralFifths = (fifths: number) => mod(fifths + 5, 12) - 5
+
+function fjsPrimeVector(prime: number): PitchVector {
+  const cached = primeVectors.get(prime)
+  if (cached) return cached
+  const position = Math.log2(prime)
+  for (let abs = 0; ; abs++) {
+    for (const fifths of abs ? [abs, -abs] : [0]) {
+      const octaves = Math.round(position - fifths * LOG_THREE)
+      if (Math.abs(position - (octaves + fifths * LOG_THREE)) < FJS_TOLERANCE) {
+        const vector = { octaves, fifths }
+        primeVectors.set(prime, vector)
+        return vector
+      }
+    }
+  }
+}
+
+function parseSpelling(spelling: string): PitchClassSpelling | undefined {
+  const match = /^([A-G])(♯*|♭*)$/.exec(spelling)
+  if (!match) return undefined
+  return { letter: 'CDEFGAB'.indexOf(match[1]), accidental: match[2].startsWith('♭') ? -match[2].length : match[2].length }
+}
+
+function fifthsForSpelling(spelling: string): number | undefined {
+  const pitch = parseSpelling(spelling)
+  return pitch && NATURAL_FIFTHS[pitch.letter] + 7 * pitch.accidental
+}
+
+const TONIC_FIFTHS = TONIC_NAMES.map(name => fifthsForSpelling(name)!)
+const tonicFifths = (tonic: number) => TONIC_FIFTHS[mod(tonic, 12)]
+
+function classForFifths(fifths: number): PitchClassSpelling {
+  const letter = FIFTH_LETTERS[mod(fifths, 7)]
+  return { letter, accidental: (fifths - NATURAL_FIFTHS[letter]) / 7 }
+}
+
+function formatSpelling({ letter, accidental }: PitchClassSpelling): string {
+  return LETTERS[letter] + (accidental > 0 ? '♯' : '♭').repeat(Math.abs(accidental))
+}
+
+export function spellingForFifths(fifths: number): string {
+  return formatSpelling(classForFifths(fifths))
+}
+
+function vectorForPitch(letter: number, accidental: number, octave: number): PitchVector {
+  return {
+    octaves: octave + NATURAL_TWOS[letter] - 11 * accidental,
+    fifths: NATURAL_FIFTHS[letter] + 7 * accidental
+  }
+}
+
+function addRatio(exponents: Map<number, number>, numerator: number, denominator: number, direction: RatioSpec['direction'] = 'up', powerScale = 1) {
+  const sign = direction === 'down' ? -powerScale : powerScale
+  for (const [prime, power] of primeFactors(numerator)) exponents.set(prime, (exponents.get(prime) ?? 0) + sign * power)
+  for (const [prime, power] of primeFactors(denominator)) exponents.set(prime, (exponents.get(prime) ?? 0) - sign * power)
+}
+
+function spellFactors({ octaves, fifths }: PitchVector, exponents: Map<number, number>): ResolvedPitch {
+  let primeLimit = 1
+  for (const [prime, power] of exponents) {
+    if (!power) continue
+    const vector = fjsPrimeVector(prime)
+    octaves += vector.octaves * power
+    fifths += vector.fifths * power
+    primeLimit = Math.max(primeLimit, prime)
+  }
+  const { letter, accidental } = classForFifths(fifths)
+  return { letter, accidental, octave: octaves - NATURAL_TWOS[letter] + 11 * accidental, primeLimit }
+}
+
+export function rationalSpelling(tonicPitchClass: number, numerator: number, denominator: number, direction: RatioSpec['direction'] = 'up'): string {
+  const exponents = new Map<number, number>()
+  addRatio(exponents, numerator, denominator, direction)
+  const { letter, accidental } = parseSpelling(TONIC_NAMES[mod(tonicPitchClass, 12)])!
+  return formatSpelling(spellFactors(vectorForPitch(letter, accidental, 0), exponents))
+}
+
+export type IntervalQuality = 'perfect' | 'major' | 'minor' | 'augmented' | 'diminished'
+export type IntervalQualityMarker = Exclude<IntervalQuality, 'perfect'>
+
+function normalizedUnsignedRatio(ratio: Pick<RatioSpec, 'numerator' | 'denominator'>): [number, number] {
+  let [numerator, denominator] = normalizeRatio(ratio.numerator, ratio.denominator)
+  if (numerator < denominator) [numerator, denominator] = [denominator, numerator]
+  return [numerator, denominator]
+}
+
+/** 最高质数限 P 仅位于约分后分子（上泛音音程）时返回 true。 */
+export function isOtonalInterval(ratio: Pick<RatioSpec, 'numerator' | 'denominator'>): boolean {
+  const [numerator, denominator] = normalizedUnsignedRatio(ratio)
+  const numeratorLimit = primeFactors(numerator).at(-1)?.[0] ?? 1
+  const denominatorLimit = primeFactors(denominator).at(-1)?.[0] ?? 1
+  return numeratorLimit > denominatorLimit
+}
+
+export function fjsIntervalFifths(ratio: Pick<RatioSpec, 'numerator' | 'denominator'>): number {
+  const [numerator, denominator] = normalizedUnsignedRatio(ratio)
+  let fifths = 0
+  for (const [prime, power] of primeFactors(numerator)) fifths += fjsPrimeVector(prime).fifths * power
+  for (const [prime, power] of primeFactors(denominator)) fifths -= fjsPrimeVector(prime).fifths * power
+  return fifths
+}
+
+export function fjsIntervalQuality(ratio: Pick<RatioSpec, 'numerator' | 'denominator'>): IntervalQuality {
+  const fifths = fjsIntervalFifths(ratio)
+  if (fifths >= -1 && fifths <= 1) return 'perfect'
+  if (fifths >= 2 && fifths <= 5) return 'major'
+  if (fifths <= -2 && fifths >= -5) return 'minor'
+  return fifths >= 6 ? 'augmented' : 'diminished'
+}
+
+/**
+ * 和音图空心圆音程性质标记规则：
+ * - 最高质数位于分母：标记（纯音程按大音程标）。
+ * - 最高质数位于分子且为增/减音程：标记。
+ * - 其余情况免标。
+ */
+export function intervalQualityMarker(ratio: Pick<RatioSpec, 'numerator' | 'denominator'>): IntervalQualityMarker | null {
+  const [numerator, denominator] = normalizedUnsignedRatio(ratio)
+  const numeratorLimit = primeFactors(numerator).at(-1)?.[0] ?? 1
+  const denominatorLimit = primeFactors(denominator).at(-1)?.[0] ?? 1
+  if (numeratorLimit === denominatorLimit) return null
+  const quality = fjsIntervalQuality(ratio)
+  if (denominatorLimit > numeratorLimit) {
+    return quality === 'perfect' ? 'major' : quality
+  }
+  return quality === 'augmented' || quality === 'diminished' ? quality : null
+}
+
 export function pitchClassSpelling(tonicPitchClass: number, semitonesFromTonic: number, mode = 'chromatic'): PitchClassSpelling {
-  const tonic = TONIC_SPELLINGS[((tonicPitchClass % 12) + 12) % 12]
-  const offset = ((semitonesFromTonic % 12) + 12) % 12
-  const letterStep = MODE_LETTER_OVERRIDES[mode]?.[offset] ?? RELATIVE_LETTER_STEPS[offset]
-  const letter = (tonic[0] + letterStep) % 7
-  const pitchClass = (tonicPitchClass + offset) % 12
-  let accidental = pitchClass - NATURAL_PITCH_CLASSES[letter]
-  while (accidental > 6) accidental -= 12
-  while (accidental < -6) accidental += 12
-  return { letter, accidental }
+  const tonic = tonicFifths(tonicPitchClass), offset = mod(semitonesFromTonic, 12)
+  const scale = PITCH_MODES[mode]
+  const degree = scale?.length === 7 ? scale.indexOf(offset) : -1
+  if (degree >= 0) {
+    return classForFifths(tonic + NATURAL_FIFTHS[degree] + 7 * (offset - NATURAL_PITCH_CLASSES[degree]))
+  }
+  // Seven is its own inverse modulo twelve. Prefer the closest fifths to the tonic on ties.
+  const nearest = tonic + centralFifths(7 * offset)
+  const local = classForFifths(nearest)
+  const simple = classForFifths(centralFifths(nearest))
+  return Math.abs(simple.accidental) < Math.abs(local.accidental) ? simple : local
 }
 
 export function pitchNameForOffset(tonicPitchClass: number, semitonesFromTonic: number, mode = 'chromatic'): string {
-  const spelling = pitchClassSpelling(tonicPitchClass, semitonesFromTonic, mode)
-  const accidental = spelling.accidental > 0 ? '♯'.repeat(spelling.accidental) : '♭'.repeat(-spelling.accidental)
-  return `${'CDEFGAB'[spelling.letter]}${accidental}`
+  return formatSpelling(pitchClassSpelling(tonicPitchClass, semitonesFromTonic, mode))
 }
 
 export type TuningSource = Pick<JiProject, 'pitchRatios' | 'pitchNames' | 'pitchMode' | 'pitchTonic' | 'tuningSystem' | 'tuningEdo' | 'tuningIntervals'> & TuningSettings
 export type TuningHarmonizationSource = Pick<JiProject, 'pitchTonic' | 'tuningSystem' | 'tuningEdo' | 'harmonizeRatiosToEdo'> & Partial<TuningSource>
 export type EdoHarmonizationSource = TuningHarmonizationSource
-export interface TuningPitch { value: number; name: string; cents: number; source: string; spelling?: string }
+export interface TuningPitch { value: number; name: string; cents: number; source: string; spelling?: string; fifths?: number }
 
 export const LEGACY_C4 = 440 * 2 ** (-9 / 12)
 export const MIN_TUNING_PERIOD_CENTS = 1
@@ -176,17 +306,22 @@ function edoDivisions(tuning: Pick<JiProject, 'tuningEdo'>): number {
 }
 
 /** 音级索引按文件顺序排列，网格绘制另行按频率排序。 */
-export function tuningScaleIntervals(tuning: TuningSource): TuningInterval[] {
+export function tuningScaleIntervals(tuning: TuningSource): Array<TuningInterval & { spelling?: string; fifths?: number }> {
   if (tuning.tuningSystem === 'preset' || !tuning.tuningSystem) {
-    return jiPresetIntervals(tuning).slice(1).map(({ numerator, denominator, name }) => ({ numerator, denominator, name }))
+    return jiPresetIntervals(tuning).slice(1).map(({ numerator, denominator, name, spelling }) => ({ numerator, denominator, name, spelling }))
   }
   if (tuning.tuningSystem === 'well') {
-    return wellTemperamentCents(tuning.wellPreset ?? 'werckmeister-iii').slice(1).map((cents, index) => ({
-      cents, name: pitchNameForOffset(tuning.pitchTonic, index + 1)
-    }))
+    return wellTemperamentCents(tuning.wellPreset ?? 'werckmeister-iii').slice(1).map((cents, index) => {
+      const spelling = pitchNameForOffset(tuning.pitchTonic, index + 1)
+      return { cents, name: spelling, spelling }
+    })
   }
   if (tuning.tuningSystem === 'regular') {
-    return regularScaleIntervals(tuning.regularTemperament ?? defaultRegularTemperament())
+    const tonic = tonicFifths(tuning.pitchTonic)
+    return regularScaleIntervals(tuning.regularTemperament ?? defaultRegularTemperament()).map(interval => {
+      const spelling = spellingForFifths(tonic + interval.fifths)
+      return { ...interval, name: spelling, spelling }
+    })
   }
   const intervals = tuning.tuningIntervals ?? []
   if (tuning.tuningSystem === 'edo' && !intervals.length) return Array.from({ length: edoDivisions(tuning) - 1 }, (_, index) => ({ steps: index + 1 }))
@@ -202,21 +337,25 @@ export function keyboardScaleDegree(mapping: KeyboardMapping, key: number, scale
 }
 
 function scaleDegreeRatio(degree: number, intervals: TuningInterval[], edo: number, period: number): number {
+  if (!Number.isSafeInteger(degree)) return NaN
   const size = intervals.length + 1, repeats = Math.floor(degree / size)
   const index = degree - repeats * size
+  if (index < 0 || index >= size) return NaN
   return (index === 0 ? 1 : tuningIntervalRatio(intervals[index - 1], edo, period)) * period ** repeats
 }
 
 export function tuningTonicFrequency(tuning: Pick<JiProject, 'pitchTonic'> & TuningSettings & Partial<TuningSource>): number {
   const legacyTonic = LEGACY_C4 * 2 ** (tuning.pitchTonic / 12)
+  const validHz = (value?: number | null) => typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : undefined
   const mapping = tuning.keyboardMapping
-  if (!mapping) return tuning.referenceHz ?? legacyTonic
-  if (mapping.keyFrequencies) return mapping.keyFrequencies[mapping.middleKey] ?? tuning.referenceHz ?? legacyTonic
+  if (!mapping) return validHz(tuning.referenceHz) ?? legacyTonic
+  if (mapping.keyFrequencies) return validHz(mapping.keyFrequencies[mapping.middleKey]) ?? validHz(tuning.referenceHz) ?? legacyTonic
   const intervals = tuningScaleIntervals(tuning as TuningSource)
   const degree = keyboardScaleDegree(mapping, mapping.referenceKey, intervals.length + 1)
   if (degree === undefined) return legacyTonic
-  const reference = tuning.referenceHz ?? 440 * 2 ** ((mapping.referenceKey - 69) / 12)
-  return reference / scaleDegreeRatio(degree, intervals, edoDivisions(tuning as TuningSource), tuningPeriod(tuning))
+  const reference = validHz(tuning.referenceHz) ?? 440 * 2 ** ((mapping.referenceKey - 69) / 12)
+  const ratio = scaleDegreeRatio(degree, intervals, edoDivisions(tuning as TuningSource), tuningPeriod(tuning))
+  return validHz(reference / ratio) ?? legacyTonic
 }
 
 /** undefined 表示该 MIDI 键未映射或位于映射范围之外。 */
@@ -241,10 +380,14 @@ export function edoHarmonizationActive(tuning: EdoHarmonizationSource): boolean 
 
 /** 把独立音符投影到以当前调式主音为基准的最近 N-EDO 格点。 */
 export function nearestEdoGridFrequency(frequency: number, tuning: EdoHarmonizationSource): number {
-  if (!edoHarmonizationActive(tuning)) return frequency
+  if (!edoHarmonizationActive(tuning) || !(frequency > 0) || !Number.isFinite(frequency)) return frequency
   const edo = edoDivisions(tuning), period = tuningPeriod(tuning), tonic = tuningTonicFrequency(tuning)
-  const steps = Math.round(Math.log(frequency / tonic) / Math.log(period) * edo)
-  return tonic * period ** (steps / edo)
+  const logPeriod = Math.log(period)
+  if (!(tonic > 0) || !Number.isFinite(tonic) || !(logPeriod > 0)) return frequency
+  const steps = Math.round((Math.log(frequency) - Math.log(tonic)) / logPeriod * edo)
+  const direct = tonic * period ** (steps / edo)
+  const projected = direct > 0 && Number.isFinite(direct) ? direct : Math.exp(Math.log(tonic) + (steps / edo) * logPeriod)
+  return projected > 0 && Number.isFinite(projected) ? projected : frequency
 }
 
 export function ratioEdoSteps(ratio: RatioSpec, tuning: EdoHarmonizationSource): number {
@@ -267,7 +410,13 @@ export function edoGridPosition(frequency: number, tuning: EdoHarmonizationSourc
 }
 
 export function customPitchName(tonic: number, interval: TuningInterval, _system: TuningSystem, edo = 12, period = 2): string {
-  if (interval.name?.trim()) return interval.name.trim()
+  return interval.name?.trim() || intervalSpelling(tonic, interval, edo, period)
+}
+
+function intervalSpelling(tonic: number, interval: TuningInterval, edo: number, period: number): string {
+  if (interval.numerator !== undefined && interval.denominator !== undefined) {
+    return rationalSpelling(tonic, interval.numerator, interval.denominator)
+  }
   const octaves = Math.log2(tuningIntervalRatio(interval, edo, period))
   return pitchNameForOffset(tonic, Math.round(octaves * 12))
 }
@@ -275,13 +424,11 @@ export function customPitchName(tonic: number, interval: TuningInterval, _system
 export function tuningPitches(tuning: TuningSource): TuningPitch[] {
   const system = tuning.tuningSystem ?? 'preset'
   const period = Math.max(MIN_TUNING_PERIOD, tuningPeriod(tuning)), edo = edoDivisions(tuning)
-  const root = tuning.pitchNames?.[0]?.trim() || pitchNameForOffset(tuning.pitchTonic, 0, tuning.pitchMode)
-  const pitches: TuningPitch[] = [{ value: 1, source: system === 'edo' ? '0 步' : '1/1', name: root, cents: 0 }]
+  const spelling = pitchNameForOffset(tuning.pitchTonic, 0, tuning.pitchMode)
+  const root = tuning.pitchNames?.[0]?.trim() || spelling
+  const pitches: TuningPitch[] = [{ value: 1, source: system === 'edo' ? '0 步' : '1/1', name: root, spelling, fifths: tonicFifths(tuning.pitchTonic), cents: 0 }]
   const unique = new Set([0])
-  const intervals: Array<TuningInterval & { spelling?: string }> = system === 'preset'
-    ? jiPresetIntervals(tuning).slice(1)
-    : tuningScaleIntervals(tuning)
-  for (const interval of intervals) {
+  for (const interval of tuningScaleIntervals(tuning)) {
     const ratio = tuningIntervalRatio(interval, edo, period)
     if (!Number.isFinite(ratio) || ratio <= 0) continue
     const cycles = Math.floor(Math.log(ratio) / Math.log(period))
@@ -291,16 +438,20 @@ export function tuningPitches(tuning: TuningSource): TuningPitch[] {
     unique.add(key)
     const source = interval.numerator !== undefined ? `${interval.numerator}/${interval.denominator}`
       : interval.cents !== undefined ? `${Number(interval.cents.toFixed(5))}¢` : `${interval.steps}/${edo} EDO`
-    const name = customPitchName(tuning.pitchTonic, interval, system === 'preset' ? 'ratio' : system, edo, period)
-    pitches.push({ value, source, name, cents, spelling: interval.spelling })
+    const spelling = interval.spelling ?? intervalSpelling(tuning.pitchTonic, interval, edo, period)
+    const name = interval.name?.trim() || spelling
+    const fifths = interval.fifths !== undefined ? tonicFifths(tuning.pitchTonic) + interval.fifths : undefined
+    pitches.push({ value, source, name, cents, spelling, fifths })
   }
-  if (system === 'preset') pitches[0].spelling = pitchNameForOffset(tuning.pitchTonic, 0, tuning.pitchMode)
   return pitches.sort((left, right) => left.value - right.value)
 }
 
 function gridPitch(frequency: number, tuning: TuningSource, pitches: TuningPitch[]) {
-  const position = Math.log2(frequency / tuningTonicFrequency(tuning))
+  const ratio = frequency / tuningTonicFrequency(tuning)
+  if (!(ratio > 0) || !Number.isFinite(ratio)) return undefined
+  const position = Math.log2(ratio)
   const period = Math.log2(tuningPeriod(tuning))
+  if (!(period > 0) || !Number.isFinite(period)) return undefined
   for (const pitch of pitches) {
     const octave = Math.round((position - Math.log2(pitch.value)) / period)
     if (Math.abs(position - octave * period - Math.log2(pitch.value)) * 1200 < .1) return { pitch, octave }
@@ -308,105 +459,160 @@ function gridPitch(frequency: number, tuning: TuningSource, pitches: TuningPitch
   return undefined
 }
 
-function spellingOctave(spelling: string, frequency: number): number {
-  const match = /^([A-G])([♯♭]*)$/.exec(spelling)
+interface ResolvedPitch extends PitchClassSpelling {
+  octave: number
+  primeLimit: number
+  name?: string
+}
+
+function spellingOctave(spelling: PitchClassSpelling, frequency: number): number {
   const midi = 69 + 12 * Math.log2(frequency / 440)
-  if (!match) return Math.floor((Math.round(midi)) / 12) - 1
-  const letter = 'CDEFGAB'.indexOf(match[1])
-  const alteration = [...match[2]].reduce((sum, char) => sum + (char === '♯' ? 1 : -1), 0)
-  return Math.round((midi - NATURAL_PITCH_CLASSES[letter] - alteration) / 12) - 1
+  return Math.round((midi - NATURAL_PITCH_CLASSES[spelling.letter] - spelling.accidental) / 12) - 1
 }
 
-function spelledFrequencyName(spelling: string, frequency: number, dimension = '', octave = spellingOctave(spelling, frequency)): string {
-  return `${spelling}${octave}${dimension}`
+function tonicVector(tuning: TuningSource): PitchVector {
+  const pitch = parseSpelling(TONIC_NAMES[mod(tuning.pitchTonic, 12)])!
+  return vectorForPitch(pitch.letter, pitch.accidental, spellingOctave(pitch, tuningTonicFrequency(tuning)))
 }
 
-/** Names shared by tuning tables and note inspectors. Grid labels take priority. */
-export function tuningFrequencyName(frequency: number, tuning: TuningSource, pitches = tuningPitches(tuning)): string {
-  const tonic = tuningTonicFrequency(tuning)
-  const position = Math.log2(frequency / tonic)
-  if (tuning.tuningSystem === 'edo') {
-    const edo = Math.max(2, Math.round(Number(tuning.tuningEdo) || 12))
-    const period = tuningPeriod(tuning), span = Math.log2(period)
-    const absoluteStep = Math.round(position / span * edo)
-    if (Math.abs(position - absoluteStep * span / edo) * 1200 < .1) {
-      const steps = ((absoluteStep % edo) + edo) % edo
-      const interval = steps === 0 ? { steps, name: tuning.pitchNames?.[0] } : tuning.tuningIntervals.find(item => item.steps === steps) ?? { steps }
-      const name = customPitchName(tuning.pitchTonic, interval, 'edo', edo, period)
-      return spelledFrequencyName(name, frequency)
+function displayPitch(pitch: ResolvedPitch): string {
+  if (pitch.name) return pitch.name + pitch.octave
+  const suffix = pitch.primeLimit >= 5 ? [...String(pitch.primeLimit)].map(digit => '⁰¹²³⁴⁵⁶⁷⁸⁹'[Number(digit)]).join('') : ''
+  return formatSpelling(pitch) + pitch.octave + suffix
+}
+
+const smoothNumbers = Array.from({ length: 257 }, (_, n) => n > 0 && primeFactors(n).every(([p]) => p <= 31))
+
+function smoothRatio(ratio: number, tolerance: number) {
+  const octave = Math.floor(Math.log2(ratio))
+  const value = ratio / 2 ** octave
+  // Within 0.02 cents only the nearest numerator can qualify. For value >= 1
+  // both n and d increase with d, so the first reduced hit minimizes n*d.
+  for (let d = 1; d <= 256; d++) {
+    if (!smoothNumbers[d]) continue
+    const n = Math.round(value * d)
+    if (n > 256) break
+    if (smoothNumbers[n] && Math.abs(1200 * Math.log2(value * d / n)) < tolerance && gcd(n, d) === 1) {
+      return { n, d, octave }
     }
   }
+}
+
+type GridMatch = ReturnType<typeof gridPitch>
+
+function customGridName(pitch: TuningPitch | undefined, tuning: TuningSource): string | undefined {
+  if (!pitch) return undefined
+  if (pitch.name !== pitch.spelling) return pitch.name
+  // An explicit label can coincide with the default spelling.
+  if (pitch.value === 1) return tuning.pitchNames?.[0]?.trim() || undefined
+  if (tuning.tuningSystem === 'preset' || !tuning.tuningSystem) {
+    const ratios = tuning.jiPreset ? JI_PRESET_RATIOS[tuning.jiPreset] : tuning.pitchRatios
+    return tuning.pitchNames?.some((name, i) => name.trim() === pitch.name && ratios[i]?.join('/') === pitch.source)
+      ? pitch.name : undefined
+  }
+  if (tuning.tuningSystem === 'regular' || tuning.tuningSystem === 'well') return undefined
+  return tuning.tuningIntervals?.some(interval => interval.name?.trim() === pitch.name &&
+    Math.abs(Math.log2(tuningIntervalRatio(interval, edoDivisions(tuning), tuningPeriod(tuning)) / pitch.value)) < 1e-10)
+    ? pitch.name : undefined
+}
+
+function rootVector(frequency: number, tuning: TuningSource, match: GridMatch, exponents: Map<number, number>): PitchVector {
+  const period = tuningPeriod(tuning)
+  const ratio = frequency / tuningTonicFrequency(tuning)
+  if (!(ratio > 0) || !Number.isFinite(ratio)) {
+    const midi = Math.round(69 + 12 * Math.log2(frequency / 440))
+    const fallback = pitchClassSpelling(0, midi)
+    return vectorForPitch(fallback.letter, fallback.accidental, spellingOctave(fallback, frequency))
+  }
+  const source = match && /^(\d+)\/(\d+)$/.exec(match.pitch.source)
+  if (source) {
+    const n = Number(source[1]), d = Number(source[2])
+    // Grid values may already be reduced by one or more periods.
+    const cycles = Math.round(Math.log(ratio * d / n) / Math.log(period))
+    if (!cycles || period === 2 || tuning.periodRatio) {
+      addRatio(exponents, n, d)
+      if (cycles) {
+        const [pn, pd] = period === 2 ? [2, 1] : tuning.periodRatio!
+        addRatio(exponents, pn, pd, 'up', cycles)
+      }
+      return tonicVector(tuning)
+    }
+  }
+
+  // Exact smooth rationals (within 0.02 cents) take priority over nearby 0.1-cent tempered grid hits.
+  const smooth = smoothRatio(ratio, .02)
+  if (smooth) {
+    addRatio(exponents, smooth.n, smooth.d)
+    exponents.set(2, (exponents.get(2) ?? 0) + smooth.octave)
+    return tonicVector(tuning)
+  }
+
+  // Preserve the exact spelling of tempered grid points, including sparse EDO steps.
+  const pitch = match?.pitch
+  let spelling = pitch?.fifths !== undefined ? classForFifths(pitch.fifths) : parseSpelling(pitch?.spelling ?? '')
+  if (!match && tuning.tuningSystem === 'edo') {
+    const position = Math.log2(ratio), span = Math.log2(period), edo = edoDivisions(tuning)
+    const step = Math.round(position / span * edo)
+    if (Math.abs(position - step * span / edo) * 1200 < .1) {
+      spelling = parseSpelling(intervalSpelling(tuning.pitchTonic, { steps: mod(step, edo) }, edo, period))
+    }
+  }
+
+  spelling ??= pitchClassSpelling(tuning.pitchTonic, Math.round(12 * Math.log2(ratio)), tuning.pitchMode)
+  return vectorForPitch(spelling.letter, spelling.accidental, spellingOctave(spelling, frequency))
+}
+
+function frequencyPitch(frequency: number, tuning: TuningSource, pitches: TuningPitch[]): ResolvedPitch {
   const match = gridPitch(frequency, tuning, pitches)
-  if (match) {
-    return spelledFrequencyName(match.pitch.name, frequency)
-  }
-  const semitone = Math.round(position * 12)
-  return spelledFrequencyName(pitchNameForOffset(tuning.pitchTonic, semitone, tuning.pitchMode), frequency)
+  const exponents = new Map<number, number>()
+  const base = rootVector(frequency, tuning, match, exponents)
+  return { ...spellFactors(base, exponents), name: customGridName(match?.pitch, tuning) }
 }
 
-const NATURAL_FIFTHS = [0, 2, 4, -1, 1, 3, 5]
-const FIFTH_LETTERS = [0, 4, 1, 5, 2, 6, 3]
-const PRIME_FIFTHS = new Map([[2, 0], [3, 1], [5, 4], [7, -2], [11, -1], [13, 3]])
-function primeFifths(prime: number): number {
-  const cached = PRIME_FIFTHS.get(prime); if (cached !== undefined) return cached
-  const position = Math.log2(prime)
-  let best = 0, distance = Infinity
-  for (let fifths = -7; fifths <= 7; fifths++) {
-    const difference = position - fifths * Math.log2(3 / 2)
-    const error = Math.abs(difference - Math.round(difference))
-    if (error < distance) { best = fifths; distance = error }
-  }
-  PRIME_FIFTHS.set(prime, best); return best
+export function tuningFrequencyName(frequency: number, tuning: TuningSource, pitches = tuningPitches(tuning)): string {
+  return displayPitch(frequencyPitch(frequency, tuning, pitches))
 }
 
-function fifthsForSpelling(spelling: string): number {
-  const match = /^([A-G])([♯♭]*)$/.exec(spelling)!
-  return NATURAL_FIFTHS['CDEFGAB'.indexOf(match[1])] + [...match[2]].reduce((sum, char) => sum + (char === '♯' ? 7 : -7), 0)
-}
-
-/** Resolve an exact ratio chain before assigning a dimension. Cancelling prime
- * factors must not leave the dimension of an intermediate edge on the label. */
-export function tuningNoteName(note: JiNote, notes: ReadonlyMap<string, JiNote>, tuning: TuningSource, frequency = note.frequency, pitches = tuningPitches(tuning)): string {
-  const ordinary = tuningFrequencyName(frequency, tuning, pitches)
-  const system = tuning.tuningSystem
-  if (frequency !== note.frequency && (system === 'well' || system === 'preset' || system === 'ratio' || system === 'cents')) return ordinary
-  if (!note.parentId || !note.ratio || gridPitch(note.frequency, tuning, pitches)) return ordinary
+/** Accumulate the complete chain before spelling or measuring its prime limit.
+ * An intermediate grid hit must not change the spelling or interrupt cancellation. */
+function derivedPitch(note: JiNote, notes: ReadonlyMap<string, JiNote>, tuning: TuningSource, pitches: TuningPitch[]) {
   const exponents = new Map<number, number>(), visited = new Set<string>()
-  const add = (integer: number, sign: number) => {
-    for (const [prime, exponent] of primeFactors(integer)) exponents.set(prime, (exponents.get(prime) || 0) + exponent * sign)
-  }
-  let root = note, relativeOctaves = 0
-  while (root.parentId && root.ratio) {
-    if (visited.has(root.id)) return ordinary
+  let root = note
+  while (root.parentId && !root.edoPitchOverride) {
+    if (!root.ratio || visited.has(root.id)) return undefined
     visited.add(root.id)
-    const parent = notes.get(root.parentId); if (!parent) return ordinary
-    const sign = root.ratio.direction === 'down' ? -1 : 1
-    add(root.ratio.numerator, sign); add(root.ratio.denominator, -sign)
-    relativeOctaves += sign * Math.log2(root.ratio.numerator / root.ratio.denominator)
+    const parent = notes.get(root.parentId)
+    if (!parent) return undefined
+    const { numerator, denominator, direction } = root.ratio
+    addRatio(exponents, numerator, denominator, direction)
     root = parent
   }
-  const anchor = gridPitch(root.frequency, tuning, pitches)
-  const rational = anchor && /^(\d+)\/(\d+)$/.exec(anchor.pitch.source)
-  let fifths: number
-  if (rational) {
-    add(Number(rational[1]), 1); add(Number(rational[2]), -1)
-    fifths = fifthsForSpelling(pitchNameForOffset(tuning.pitchTonic, 0))
-  } else {
-    const offset = Math.round(12 * Math.log2(root.frequency / tuningTonicFrequency(tuning)))
-    fifths = fifthsForSpelling(pitchNameForOffset(tuning.pitchTonic, offset, tuning.pitchMode))
+  const base = rootVector(root.frequency, tuning, gridPitch(root.frequency, tuning, pitches), exponents)
+  return spellFactors(base, exponents)
+}
+
+function resolveNotePitch(note: JiNote, notes: ReadonlyMap<string, JiNote>, tuning: TuningSource, frequency: number, pitches: TuningPitch[]): ResolvedPitch {
+  const projected = frequency !== note.frequency
+  const system = tuning.tuningSystem
+  if (note.parentId && note.ratio && !note.edoPitchOverride && (!projected || system === 'edo' || system === 'regular')) {
+    const derived = derivedPitch(note, notes, tuning, pitches)
+    if (derived) {
+      const grid = projected ? undefined : gridPitch(frequency, tuning, pitches)?.pitch
+      return { ...derived, name: customGridName(grid, tuning) }
+    }
   }
-  let dimension = 2
-  for (const [prime, exponent] of exponents) if (exponent) { fifths += primeFifths(prime) * exponent; dimension = Math.max(dimension, prime) }
-  const letter = FIFTH_LETTERS[((fifths % 7) + 7) % 7]
-  const accidental = (fifths - NATURAL_FIFTHS[letter]) / 7
-  const spelling = Math.abs(accidental) <= 2
-    ? `${'CDEFGAB'[letter]}${accidental > 0 ? '♯'.repeat(accidental) : '♭'.repeat(-accidental)}`
-    : pitchNameForOffset(tuning.pitchTonic, Math.round(12 * Math.log2(frequency / tuningTonicFrequency(tuning))), tuning.pitchMode)
-  const superscript = [...String(dimension)].map(digit => '⁰¹²³⁴⁵⁶⁷⁸⁹'[Number(digit)]).join('')
-  const rootOffset = Math.round(12 * Math.log2(root.frequency / tuningTonicFrequency(tuning)))
-  const rootSpelling = anchor?.pitch.spelling ?? pitchNameForOffset(tuning.pitchTonic, rootOffset, tuning.pitchMode)
-  const octave = spellingOctave(rootSpelling, root.frequency) + Math.floor(relativeOctaves + 1e-9)
-  return spelledFrequencyName(spelling, frequency, superscript, octave)
+  return frequencyPitch(frequency, tuning, pitches)
+}
+
+export function tuningNoteName(note: JiNote, notes: ReadonlyMap<string, JiNote>, tuning: TuningSource, frequency = note.frequency, pitches = tuningPitches(tuning)): string {
+  return displayPitch(resolveNotePitch(note, notes, tuning, frequency, pitches))
+}
+
+export function spelledNotePitch(note: JiNote, notes: ReadonlyMap<string, JiNote>, tuning: TuningSource, frequency = note.frequency, pitches = tuningPitches(tuning)) {
+  if (!(frequency > 0) || !Number.isFinite(frequency)) return undefined
+  const { letter, accidental, octave } = resolveNotePitch(note, notes, tuning, frequency, pitches)
+  if (!Number.isInteger(letter) || letter < 0 || letter >= LETTERS.length || !Number.isFinite(accidental) || !Number.isInteger(octave)) return undefined
+  return { step: LETTERS[letter], accidental, octave }
 }
 
 export function* tuningGrid(tuning: TuningSource, low: number, high: number, pitches = tuningPitches(tuning)): IterableIterator<{ frequency: number; tonic: boolean }> {

@@ -137,7 +137,7 @@ function makeTrack(index: number, name = `轨道 ${index + 1}`): Track {
 
 function makeProject(_demo = false): JiProject {
   const tracks = [makeTrack(0, '钢琴')]
-  const created: JiProject = { version: 2, name: '我的纯律工程', bpm: 120, signature: '4/4', snap: 1, bars: 16, loop: true, metronome: false, swingEnabled: false, swingAmount: 50, pitchRatios: generateTwelveToneRatios('chromatic'), pitchMode: 'chromatic', pitchTonic: 0, tuningSystem: 'preset', tuningEdo: 12, harmonizeRatiosToEdo: false, tuningIntervals: [], tracks }
+  const created: JiProject = { version: 2, name: '我的纯律工程', bpm: 120, signature: '4/4', snap: 1, bars: 16, loop: true, metronome: false, swingEnabled: false, swingAmount: 50, swingDivision: 'eighth', pitchRatios: generateTwelveToneRatios('chromatic'), pitchMode: 'chromatic', pitchTonic: 0, tuningSystem: 'preset', tuningEdo: 12, harmonizeRatiosToEdo: false, tuningIntervals: [], tracks }
   const defaultTuning = loadDefaultTuning(); if (defaultTuning) applyTuningDefinition(created, defaultTuning)
   return created
 }
@@ -164,10 +164,12 @@ function sanitizeProject(raw: unknown): JiProject {
     bpm: clamp(20, Number(input.bpm) || 120, 400), signature: ['4/4', '3/4', '5/4', '6/8', '7/8'].includes(input.signature ?? '') ? input.signature! : '4/4',
     snap: sanitizeSnap(input.snap),
     bars: clamp(4, Math.round(Number(input.bars) || 16), 256), loop: input.loop !== false, metronome: Boolean(input.metronome),
-    swingEnabled: Boolean(input.swingEnabled), swingAmount: clamp(0, Number.isFinite(Number(input.swingAmount)) ? Number(input.swingAmount) : 50, 100),
+    swingEnabled: Boolean(input.swingEnabled), swingAmount: clamp(0, Number.isFinite(Number(input.swingAmount)) ? Number(input.swingAmount) : 50, 100), swingDivision: input.swingDivision === 'sixteenth' ? 'sixteenth' : 'eighth',
     pitchRatios, pitchMode,
     pitchTonic: clamp(0, Math.round(Number(input.pitchTonic) || 0), 11), tuningSystem, tuningEdo,
-    harmonizeRatiosToEdo: Boolean(input.harmonizeRatiosToEdo), tuningIntervals, tracks: []
+    harmonizeRatiosToEdo: Boolean(input.harmonizeRatiosToEdo), tuningIntervals,
+    ...(Array.isArray(input.scaleDefinitions) ? { scaleDefinitions: structuredClone(input.scaleDefinitions) } : {}),
+    tracks: []
   }
   project.tracks = input.tracks.slice(0, 64).map((rawTrack, index) => {
     const source = rawTrack as Track
@@ -768,6 +770,12 @@ function cyclePlaybackFollow(): void {
   updatePosition(currentBeat); toast(state.toast)
 }
 function seekToBeat(beat: number): void { audio.stop(); setPlayState(false); updatePosition(clamp(0, beat, totalBeats())) }
+async function restartPlaybackIfPlaying(): Promise<void> {
+  if (!audio.playing) return
+  audio.stop()
+  try { await audio.play(projectWithEffectiveFrequencies(), currentBeat >= totalBeats() ? 0 : currentBeat, updatePosition, () => setPlayState(false)) }
+  catch (error) { setPlayState(false); toast(error instanceof Error ? error.message : '无法播放', true) }
+}
 async function togglePlay(): Promise<void> {
   if (audio.playing) { audio.stop(); setPlayState(false); return }
   try { setPlayState(true); await audio.play(projectWithEffectiveFrequencies(), currentBeat >= totalBeats() ? 0 : currentBeat, updatePosition, () => setPlayState(false)) }
@@ -795,8 +803,8 @@ function renderSettings(): void {
 function openSettings(): void { closePopups(false); renderSettings(); $('#settings-menu').classList.add('open'); $('#piano-overlay').style.visibility = 'visible' }
 function renderGlobalSettings(): void {
   $('#global-bpm').value = String(project.bpm); $('#global-signature').value = project.signature; $('#global-bars').value = String(project.bars); $('#global-snap').value = String(project.snap)
-  const swingToggle = $('#global-swing') as HTMLInputElement, swingAmount = $('#global-swing-amount') as HTMLInputElement
-  swingToggle.checked = project.swingEnabled; swingAmount.value = String(project.swingAmount); swingAmount.disabled = !project.swingEnabled; $('#global-swing-value').textContent = `${Math.round(project.swingAmount)}%`
+  const swingToggle = $('#global-swing') as HTMLInputElement, swingDivision = $('#global-swing-division') as HTMLSelectElement, swingAmount = $('#global-swing-amount') as HTMLInputElement
+  swingToggle.checked = project.swingEnabled; swingDivision.value = project.swingDivision === 'sixteenth' ? 'sixteenth' : 'eighth'; swingDivision.disabled = !project.swingEnabled; swingAmount.value = String(project.swingAmount); swingAmount.disabled = !project.swingEnabled; $('#global-swing-value').textContent = `${Math.round(project.swingAmount)}%`
   $('#global-volume').value = String(activeTrack().volume)
   ;($('#global-mute') as HTMLInputElement).checked = activeTrack().muted
   ;($('#global-metronome') as HTMLInputElement).checked = project.metronome
@@ -1010,7 +1018,7 @@ function projectFromTrackCode(payload: TrackCodePayload): JiProject {
   }
   return sanitizeProject({
     ...base, name: source.name || '轨道码', bpm: context.bpm, signature: context.signature,
-    snap: context.snap, bars: context.bars, swingEnabled: context.swingEnabled, swingAmount: context.swingAmount, pitchRatios: context.pitchRatios,
+    snap: context.snap, bars: context.bars, swingEnabled: context.swingEnabled, swingAmount: context.swingAmount, swingDivision: context.swingDivision, pitchRatios: context.pitchRatios,
     pitchMode: context.pitchMode, pitchTonic: context.pitchTonic, tuningSystem: context.tuningSystem,
     tuningEdo: context.tuningEdo, harmonizeRatiosToEdo: context.harmonizeRatiosToEdo,
     tuningIntervals: context.tuningIntervals, tracks: [rawTrack]
@@ -1389,9 +1397,10 @@ $('#global-bpm').addEventListener('change', () => { const value = Number($('#glo
 $('#global-signature').addEventListener('change', () => { checkpoint(); project.signature = $('#global-signature').value; renderAll(); commit() })
 $('#global-bars').addEventListener('change', () => { checkpoint(); project.bars = clamp(4, Math.round(Number($('#global-bars').value) || project.bars), 256); renderAll(); commit() })
 $('#global-snap').addEventListener('change', () => { checkpoint(); project.snap = Number($('#global-snap').value); renderAll(); commit() })
-$('#global-swing').addEventListener('change', () => { checkpoint(); project.swingEnabled = ($('#global-swing') as HTMLInputElement).checked; renderGlobalSettings(); commit() })
+$('#global-swing').addEventListener('change', () => { checkpoint(); project.swingEnabled = ($('#global-swing') as HTMLInputElement).checked; renderGlobalSettings(); commit(); void restartPlaybackIfPlaying() })
+$('#global-swing-division').addEventListener('change', () => { checkpoint(); project.swingDivision = $('#global-swing-division').value === 'sixteenth' ? 'sixteenth' : 'eighth'; renderGlobalSettings(); commit(); void restartPlaybackIfPlaying() })
 $('#global-swing-amount').addEventListener('input', () => { $('#global-swing-value').textContent = `${Math.round(Number($('#global-swing-amount').value))}%` })
-$('#global-swing-amount').addEventListener('change', () => { checkpoint(); project.swingAmount = clamp(0, Number($('#global-swing-amount').value), 100); renderGlobalSettings(); commit() })
+$('#global-swing-amount').addEventListener('change', () => { checkpoint(); project.swingAmount = clamp(0, Number($('#global-swing-amount').value), 100); renderGlobalSettings(); commit(); void restartPlaybackIfPlaying() })
 $('#global-volume').addEventListener('pointerdown', checkpoint)
 $('#global-volume').addEventListener('input', () => { activeTrack().volume = Number($('#global-volume').value); audio.syncTracks(project.tracks) })
 $('#global-volume').addEventListener('change', () => { activeTrack().volume = Number($('#global-volume').value); audio.syncTracks(project.tracks); commit() })

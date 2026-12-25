@@ -10,6 +10,10 @@ See [community guidelines](COMMUNITY_GUIDELINES.md) and [third-party notices](TH
 
 ## Desktop application
 
+Windows users can download the standalone slim installer (`JI-DAW-Setup-2.0.0.exe`, no Node.js required) directly from the [GitHub Releases](https://github.com/Elisamin123456/JI-DAW/releases) page. The slim installer includes 5 built-in sampled instruments and synths; optional SoundFonts (`PC-98 Soundfont.sf2` / `Touhou.sf2`) can be loaded via **本地 SF2** or placed in the app's `resources/sound/` folder.
+
+To run or build from source:
+
 ```powershell
 git clone https://github.com/Elisamin123456/JI-DAW.git
 cd JI-DAW
@@ -18,6 +22,8 @@ git lfs pull
 cd desktop
 npm install
 npm start
+# Or build the slim Windows installer:
+npm run dist:win
 ```
 
 Windows: double-click `desktop/start-local.cmd` after obtaining the source. Requires Node.js 20.19 or newer. Default PC-98 soundfont and the six-track preset project are included. The optional `desktop/sound/Touhou.sf2` uses Git LFS. Desktop documentation: [desktop/README.md](desktop/README.md).

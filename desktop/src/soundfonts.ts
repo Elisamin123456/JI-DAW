@@ -1,4 +1,4 @@
-import type { InstrumentState } from './types'
+import type { InstrumentState, Track } from './types'
 
 export const BUNDLED_SOUNDFONTS = {
   pc98: { fileName: 'PC-98 Soundfont.sf2' },
@@ -17,4 +17,12 @@ export function bundledSoundfontId(instrument: Pick<InstrumentState, 'bundledId'
 
 export function defaultSf2Instrument(drum = false): InstrumentState {
   return { kind: 'sf2', bundledId: 'pc98', name: BUNDLED_SOUNDFONTS.pc98.fileName, programIndex: drum ? 143 : 0, programName: drum ? 'Standard Drums' : 'Acoustic Piano', bank: drum ? 128 : 0, missing: true }
+}
+
+export function setSf2Program(track: Track, index: number, program: { name: string; bank: number }): void {
+  track.instrument.programIndex = index
+  track.instrument.programName = program.name
+  track.instrument.bank = program.bank
+  track.instrument.missing = false
+  track.type = program.bank === 128 ? 'drum' : 'instrument'
 }

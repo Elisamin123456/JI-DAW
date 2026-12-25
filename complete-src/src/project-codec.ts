@@ -1,11 +1,12 @@
 import { DRUM_VOICES, drumKit, drumVoice, midiDrumVoice } from './drums'
-import { drumLevel, eqSettings, reverbSettings } from './mixer'
+import { compressorSettings, delaySettings, driveSettings, drumLevel, eqSettings, masterSettings, reverbSettings } from './mixer'
 import { BUILTIN_INSTRUMENTS, makeTrack, MIN_NOTE_DURATION, TRACK_COLORS, uid } from './project-tracks'
 import { gcd, parseRatio } from './ratio'
+import { buildScaleNodesFromRatios, createScaleDefinition, resolveScaleNodes, sanitizeScaleDefinitions } from './scale-definitions'
 import { bundledSoundfontId } from './soundfonts'
 import { synthPreset } from './synth'
 import { parseSignature, projectBarsForContent } from './timing'
-import { generateTwelveToneRatios, JI_PRESET_NAMES, keyboardScaleDegree, MIN_TUNING_PERIOD, MIN_TUNING_PERIOD_CENTS, PITCH_MODES, tuningIntervalRatio, tuningPeriod } from './tuning'
+import { generateTwelveToneRatios, JI_PRESET_NAMES, jiPresetIntervals, keyboardScaleDegree, MIN_TUNING_PERIOD, MIN_TUNING_PERIOD_CENTS, PITCH_MODES, tuningIntervalRatio, tuningPeriod } from './tuning'
 import { defaultRegularTemperament, REGULAR_TEMPERAMENT_NAMES, WELL_TEMPERAMENT_NAMES } from './temperament'
 import type { AudioClip, JiAnnotation, JiNote, JiProject, RatioSpec, Track, RegularTemperament, TuningInterval, TuningSettings, TuningSystem } from './types'
 
@@ -156,6 +157,22 @@ export function sanitizeSignature(value: unknown): string {
   return signature ? `${signature.numerator}/${signature.denominator}` : '4/4'
 }
 
+function migratePresetScale(project: JiProject) {
+  // Legacy presets override pitchRatios and may omit degrees (e.g. Ptolemy).
+  // Match the actual intervals before assigning a named harmonic tree.
+  const intervals = jiPresetIntervals(project)
+  const id = 'legacy-scale'
+  if (!project.jiPreset || project.jiPreset === 'duodene' || project.jiPreset === 'ptolemy') {
+    const preset = createScaleDefinition({ id, bar: 1, presetId: project.pitchMode })
+    const pitches = resolveScaleNodes(preset.nodes, 1).map(node => node.octaveRatio).sort((a, b) => a - b)
+    if (intervals.length === pitches.length && intervals.every(({ numerator, denominator }, i) =>
+      numerator / denominator === pitches[i])) return preset
+  }
+  // tuningScaleIntervals skips the first entry because the tonic is always 1/1.
+  const nodes = buildScaleNodesFromRatios(intervals.slice(1).map(({ numerator, denominator }) => [numerator, denominator]))
+  return createScaleDefinition({ id, bar: 1, nodes })
+}
+
 export function sanitizeProject(raw: unknown): JiProject {
   if (!isRecord(raw)) throw new Error('工程文件格式无效')
   const input = raw as Partial<JiProject>
@@ -179,9 +196,16 @@ export function sanitizeProject(raw: unknown): JiProject {
     snap: sanitizeSnap(input.snap),
     bars: Math.max(4, Math.round(numeric(input.bars, 16) || 16)), loop: input.loop !== false, metronome: Boolean(input.metronome),
     swingEnabled: Boolean(input.swingEnabled), swingAmount: clamp(0, numeric(input.swingAmount, 50), 100),
+    ...(input.swingDivision === 'sixteenth' ? { swingDivision: 'sixteenth' as const } : {}),
     pitchRatios, pitchMode, pitchNames: sanitizePitchNames(input.pitchNames),
+    scaleDefinitions: sanitizeScaleDefinitions(input.scaleDefinitions),
     pitchTonic: clamp(0, Math.round(numeric(input.pitchTonic, 0)), 11), tuningSystem, tuningEdo,
-    harmonizeRatiosToEdo: Boolean(input.harmonizeRatiosToEdo), tuningIntervals, ...settings, tracks: []
+    harmonizeRatiosToEdo: Boolean(input.harmonizeRatiosToEdo), tuningIntervals, ...settings,
+    ...(input.master ? { master: masterSettings(input as Pick<JiProject, 'master'>) } : {}),
+    tracks: []
+  }
+  if (input.scaleDefinitions === undefined && tuningSystem === 'preset') {
+    project.scaleDefinitions = [migratePresetScale(project)]
   }
   if (typeof input.tuningName === 'string') project.tuningName = input.tuningName.slice(0, 80)
   project.tracks = records(input.tracks).map((rawTrack, index) => {
@@ -195,6 +219,9 @@ export function sanitizeProject(raw: unknown): JiProject {
       color: /^#[0-9a-f]{6}$/i.test(source.color ?? '') ? source.color : TRACK_COLORS[index % TRACK_COLORS.length],
       volume: clamp(0, numeric(source.volume, 0), 1.25), pan: clamp(-1, numeric(source.pan, 0), 1), muted: Boolean(source.muted), solo: Boolean(source.solo), height: clamp(56, numeric(source.height, 78) || 78, 280),
       eq: eqSettings(source), reverb: reverbSettings(source),
+      ...(source.compressor ? { compressor: compressorSettings(source) } : {}),
+      ...(source.drive ? { drive: driveSettings(source) } : {}),
+      ...(source.delay ? { delay: delaySettings(source) } : {}),
       drumVolumes: Object.fromEntries(DRUM_IDS.filter(id => source.drumVolumes?.[id] !== undefined).map(id => [id, drumLevel(source, id)])),
       instrument: source.type === 'drum' && source.instrument?.kind !== 'sf2'
         ? { kind: 'synth', synthId: drumKit(source.instrument?.synthId).id, name: drumKit(source.instrument?.synthId).name, programIndex: 0 }
@@ -254,5 +281,7 @@ export function deserializeProject(text: string): JiProject {
 }
 
 export function serializeProject(project: JiProject, pretty = true): string {
-  return JSON.stringify(project, null, pretty ? 2 : undefined)
+  const output = project.scaleDefinitions === undefined ? project
+    : { ...project, scaleDefinitions: sanitizeScaleDefinitions(project.scaleDefinitions) }
+  return JSON.stringify(output, null, pretty ? 2 : undefined)
 }

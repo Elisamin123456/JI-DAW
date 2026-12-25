@@ -47,6 +47,16 @@ npm start
 
 `npm start` 会先进行 TypeScript 检查和生产构建，然后启动 Electron 桌面应用。开发界面可使用 `npm run dev`。
 
+### 精简 Windows 安装包
+
+执行以下命令可构建不含 `PC-98 Soundfont.sf2` 与 `Touhou.sf2`、仅保留 5 套内置采样乐器与合成器（约 114 MB）的 Windows 独立安装程序，产物位于 `release/JI-DAW-Setup-2.0.0.exe`：
+
+```powershell
+npm run dist:win
+```
+
+安装完成后无需 Node.js 即可直接运行，首次启动自动切换为内置乐器与合成鼓。若本地拥有 `PC-98 Soundfont.sf2` 或 `Touhou.sf2`，可通过界面中的“本地 SF2”加载一次（软件会自动记住位置），或直接放入安装目录的 `resources/sound/`（或用户数据目录的 `sound/`）中即可自动识别。
+
 固定调式和自定义调律的音名均可逐项填写，随工程、调律表和轨道码保存。派生音落在当前调律格内时使用表内名称；格外派生音按完整比例链约分后的最高质因数标上标维度，例如 C 大调的 9/8 显示 D，10/9 显示 D⁵。所有音名均不显示约等于符号。
 
 `npm run test:editor` 检查调律命名、和弦精确比例与撤销、SF2 键位及 MIDI 导出，并运行 Electron 界面与保存重载回归；截图保存到 `tests/artifacts/`。

@@ -1,0 +1,57 @@
+{
+  "appId": "io.github.elisamin123456.jidaw",
+  "productName": "JI-DAW",
+  "directories": { "output": "release" },
+  "asar": true,
+  "compression": "maximum",
+  "npmRebuild": false,
+  "nodeGypRebuild": false,
+  "electronLanguages": ["zh-CN", "en-US"],
+  "afterPack": "./scripts/after-pack.cjs",
+  "files": [
+    "dist/**/*",
+    "!dist/sound/**/*",
+    "!dist/start-local.cmd",
+    "electron/main.cjs",
+    "electron/preload.cjs",
+    "electron/asset-files.cjs",
+    "electron/ai-bridge.cjs",
+    "package.json",
+    "!node_modules/**/*",
+    "!src/**/*",
+    "!tests/**/*",
+    "!scripts/**/*",
+    "!patches/**/*",
+    "!JI-DAW web/**/*",
+    "!.publish/**/*"
+  ],
+  "extraResources": [
+    { "from": "sound/salamander", "to": "sound/salamander" },
+    { "from": "sound/strumstick", "to": "sound/strumstick" },
+    { "from": "sound/vibraphone", "to": "sound/vibraphone" },
+    { "from": "sound/ksharp", "to": "sound/ksharp" },
+    { "from": "sound/pipeorgan", "to": "sound/pipeorgan" },
+    { "from": "favicon.ico", "to": "favicon.ico" },
+    { "from": "LICENSE", "to": "LICENSE" },
+    { "from": "THIRD_PARTY_NOTICES.md", "to": "THIRD_PARTY_NOTICES.md" },
+    { "from": "COMMUNITY_GUIDELINES.md", "to": "COMMUNITY_GUIDELINES.md" },
+    { "from": "licenses", "to": "licenses" }
+  ],
+  "win": {
+    "target": [{ "target": "nsis", "arch": ["x64"] }],
+    "icon": "favicon.ico",
+    "executableName": "JI-DAW"
+  },
+  "nsis": {
+    "oneClick": false,
+    "allowToChangeInstallationDirectory": true,
+    "perMachine": false,
+    "createDesktopShortcut": true,
+    "createStartMenuShortcut": true,
+    "shortcutName": "JI-DAW",
+    "installerIcon": "favicon.ico",
+    "uninstallerIcon": "favicon.ico",
+    "deleteAppDataOnUninstall": false,
+    "artifactName": "JI-DAW-Setup-${version}.${ext}"
+  }
+}

@@ -1,4 +1,5 @@
-import { parseRatio } from './ratio'
+import { indexNoteRelationships, recalculateRatioDescendants } from './note-relationships'
+import { normalizeRatio, parseRatio, primeLimit } from './ratio'
 import type { JiNote, RatioSpec, Track } from './types'
 
 export interface ChordPreset {
@@ -42,6 +43,155 @@ export function createChordNotes(root: JiNote, track: Track, chord: ChordPreset,
     if (track.notes.some(note => !note.ghost && note.beat === root.beat && note.duration === root.duration && Math.abs(Math.log2(note.frequency / frequency)) < 1e-9)) continue
     result.push({ id: makeId(), trackId: track.id, beat: root.beat, duration: root.duration, frequency, velocity: root.velocity, muted: root.muted, color: root.color, parentId: root.id, ratio })
   }
-  if (track.notes.length + result.length > 10000) throw new Error('每条轨道最多 10000 个音符')
   return result
+}
+
+const STANDARD_FIVE_LIMIT_INTERVALS: ReadonlyArray<readonly [number, number]> = [
+  [1, 1], [16, 15], [9, 8], [6, 5], [5, 4], [4, 3], [45, 32],
+  [3, 2], [8, 5], [5, 3], [16, 9], [15, 8], [2, 1]
+]
+
+let extendedIntervalsCache: Array<readonly [number, number, number]> | undefined
+function extendedJiIntervals(): ReadonlyArray<readonly [number, number, number]> {
+  if (extendedIntervalsCache) return extendedIntervalsCache
+  const seen = new Set<string>()
+  const list: Array<readonly [number, number, number]> = []
+  for (let d = 1; d <= 16; d++) {
+    for (let n = d; n <= d * 2; n++) {
+      const [rn, rd] = normalizeRatio(n, d)
+      const key = `${rn}/${rd}`
+      if (seen.has(key)) continue
+      seen.add(key)
+      if (primeLimit({ numerator: rn, denominator: rd, direction: 'up' }) <= 13) {
+        list.push([rn, rd, 1200 * Math.log2(rn / rd)])
+      }
+    }
+  }
+  extendedIntervalsCache = list
+  return list
+}
+
+function matchExactRational(reduced: number, maxDenominator: number, maxCentsError: number, maxPrimeLimit: number): [number, number] | null {
+  let best: [number, number] | null = null
+  let bestComplexity = Infinity
+  let bestError = Infinity
+  for (let d = 1; d <= maxDenominator; d++) {
+    const n = Math.round(reduced * d)
+    if (n < d || n > d * 2) continue
+    const error = Math.abs(1200 * Math.log2(reduced / (n / d)))
+    if (error > maxCentsError) continue
+    const [rn, rd] = normalizeRatio(n, d)
+    if (primeLimit({ numerator: rn, denominator: rd, direction: 'up' }) > maxPrimeLimit) continue
+    const complexity = rn * rd
+    if (complexity < bestComplexity || (complexity === bestComplexity && error < bestError)) {
+      best = [rn, rd]
+      bestComplexity = complexity
+      bestError = error
+    }
+  }
+  return best
+}
+
+/** 推断相邻两音之间向上的纯律比值：优先精确还原已有纯律比值，十二平均律等近似音程映射到标准五限纯律。 */
+export function inferAdjacentIntervalRatio(lowerHz: number, upperHz: number): RatioSpec {
+  if (!(lowerHz > 0) || !(upperHz > 0) || !Number.isFinite(lowerHz) || !Number.isFinite(upperHz)) {
+    return parseRatio(1, 1, 'up')
+  }
+  const raw = upperHz >= lowerHz ? upperHz / lowerHz : lowerHz / upperHz
+  if (Math.abs(1200 * Math.log2(raw)) < 1) return parseRatio(1, 1, 'up')
+  const octaves = Math.max(0, Math.floor(Math.log2(raw)))
+  const reduced = Math.max(1, raw / (2 ** octaves))
+  const withOctaves = (n: number, d: number): RatioSpec => {
+    const [rn, rd] = normalizeRatio(n * (2 ** octaves), d)
+    return { numerator: rn, denominator: rd, direction: 'up' }
+  }
+
+  const exact = matchExactRational(reduced, 256, 0.01, 19)
+  if (exact) return withOctaves(exact[0], exact[1])
+
+  const nearExact = matchExactRational(reduced, 48, 0.15, 19)
+  if (nearExact) return withOctaves(nearExact[0], nearExact[1])
+
+  const reducedCents = 1200 * Math.log2(reduced)
+  let bestFive: readonly [number, number] | null = null
+  let bestFiveErr = Infinity
+  for (const candidate of STANDARD_FIVE_LIMIT_INTERVALS) {
+    const err = Math.abs(reducedCents - 1200 * Math.log2(candidate[0] / candidate[1]))
+    if (err < bestFiveErr) { bestFiveErr = err; bestFive = candidate }
+  }
+  if (bestFive && bestFiveErr <= 22) return withOctaves(bestFive[0], bestFive[1])
+
+  let bestExt: readonly [number, number, number] | null = null
+  let bestExtErr = Infinity
+  for (const candidate of extendedJiIntervals()) {
+    const err = Math.abs(reducedCents - candidate[2])
+    if (err < bestExtErr - 1e-6 || (Math.abs(err - bestExtErr) <= 1e-6 && bestExt && candidate[0] * candidate[1] < bestExt[0] * bestExt[1])) {
+      bestExtErr = err
+      bestExt = candidate
+    }
+  }
+  return bestExt ? withOctaves(bestExt[0], bestExt[1]) : withOctaves(1, 1)
+}
+
+export interface ChordGraphResult {
+  chordCount: number
+  linkedCount: number
+  rootIds: string[]
+}
+
+/**
+ * 将选中的和弦转为自底向上的链式和音图：
+ * 最低音作为根音，其余各音依次与紧邻其下的一个音建立向上纯律比值关系并重算音高。
+ * 若同时选中多个互不重叠的和弦，则按时间重叠自动分组分别生成。
+ */
+export function buildChordHarmonicGraph(track: Track, selectedIds: ReadonlySet<string>): ChordGraphResult {
+  if (track.type === 'drum' || track.type === 'audio') return { chordCount: 0, linkedCount: 0, rootIds: [] }
+  const selected = track.notes.filter(note => selectedIds.has(note.id) && !note.ghost && Number.isFinite(note.frequency) && note.frequency > 0)
+  if (selected.length < 2) return { chordCount: 0, linkedCount: 0, rootIds: [] }
+
+  const byTime = [...selected].sort((a, b) => a.beat - b.beat || a.frequency - b.frequency || a.id.localeCompare(b.id))
+  const clusters: JiNote[][] = []
+  let current: JiNote[] = []
+  let clusterEnd = -Infinity
+  for (const note of byTime) {
+    const noteEnd = note.beat + Math.max(0, note.duration)
+    if (!current.length) {
+      current = [note]
+      clusterEnd = noteEnd
+    } else if (note.beat < clusterEnd - 1e-6 || Math.abs(note.beat - current[0].beat) <= 1e-6) {
+      current.push(note)
+      clusterEnd = Math.max(clusterEnd, noteEnd)
+    } else {
+      clusters.push(current)
+      current = [note]
+      clusterEnd = noteEnd
+    }
+  }
+  if (current.length) clusters.push(current)
+
+  let chordGroups = clusters.filter(group => group.length >= 2)
+  if (!chordGroups.length) chordGroups = [selected]
+
+  const rootIds: string[] = []
+  let linkedCount = 0
+  for (const group of chordGroups) {
+    group.sort((a, b) => a.frequency - b.frequency || a.beat - b.beat || a.id.localeCompare(b.id))
+    const originalFrequencies = group.map(note => note.frequency)
+    const root = group[0]
+    delete root.parentId
+    delete root.ratio
+    delete root.edoPitchOverride
+    rootIds.push(root.id)
+    for (let index = 1; index < group.length; index++) {
+      const lower = group[index - 1]
+      const upper = group[index]
+      upper.parentId = lower.id
+      upper.ratio = inferAdjacentIntervalRatio(originalFrequencies[index - 1], originalFrequencies[index])
+      delete upper.edoPitchOverride
+      linkedCount++
+    }
+  }
+
+  recalculateRatioDescendants(indexNoteRelationships(track.notes), rootIds)
+  return { chordCount: chordGroups.length, linkedCount, rootIds }
 }

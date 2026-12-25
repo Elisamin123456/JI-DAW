@@ -1,12 +1,13 @@
 import { defineConfig } from 'vite'
-import { cpSync } from 'node:fs'
+import { cpSync, existsSync } from 'node:fs'
 
 export default defineConfig({
   base: './',
   plugins: [{
     name: 'copy-original-instruments',
     closeBundle() {
-      cpSync('sound', 'dist/sound', { recursive: true })
+      if (existsSync('sound')) cpSync('sound', 'dist/sound', { recursive: true })
+      cpSync('favicon.ico', 'dist/favicon.ico')
       cpSync('start-local.cmd', 'dist/start-local.cmd')
       cpSync('东方旧作音色预制.jidaw', 'dist/东方旧作音色预制.jidaw')
     }

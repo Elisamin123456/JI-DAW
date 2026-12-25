@@ -3,6 +3,7 @@ import { sanitizeSignature } from './project-codec'
 import { makeDrumTrack, makeTrack, uid } from './project-tracks'
 import { gcd } from './ratio'
 import { meter } from './timing'
+import { NATURAL_PITCH_CLASSES, spelledNotePitch, tuningPitches } from './tuning'
 import type { JiNote, JiProject, Track } from './types'
 
 interface XmlNode {
@@ -16,7 +17,6 @@ const localName = (name: string) => name.slice(name.lastIndexOf(':') + 1)
 const child = (node: XmlNode | undefined, name: string) => node?.children.find(item => item.name === name)
 const children = (node: XmlNode | undefined, name: string) => node?.children.filter(item => item.name === name) ?? []
 const value = (node: XmlNode | undefined, name: string) => child(node, name)?.text.trim()
-const semitones = [0, 2, 4, 5, 7, 9, 11]
 const steps = 'CDEFGAB'
 const midiToHz = (pitch: number) => 440 * 2 ** ((pitch - 69) / 12)
 
@@ -66,7 +66,7 @@ function pitchNumber(node: XmlNode, prefix = ''): number {
   const octave = Number(value(node, prefix + 'octave'))
   if (!step || !steps.includes(step) || step.length !== 1 || !Number.isInteger(octave)) return NaN
   const alter = prefix ? 0 : Number(value(node, 'alter') ?? 0)
-  return (octave + 1) * 12 + semitones[steps.indexOf(step)] + alter
+  return (octave + 1) * 12 + NATURAL_PITCH_CLASSES[steps.indexOf(step)] + alter
 }
 
 function timeSignature(time: XmlNode | undefined): string | undefined {
@@ -265,13 +265,17 @@ export function parseMusicXml(xml: string): ImportedMusicXml {
 const preferredDivisions = 10080
 const ticksPerDivision = 1_000_000
 const durationValue = (ticks: number) => String(ticks / ticksPerDivision)
-const naturalPitches = Array.from({ length: 10 }, (_, octave) => semitones.map((pitch, index) => ({ pitch: (octave + 1) * 12 + pitch, step: steps[index], octave }))).flat()
+const naturalPitches = Array.from({ length: 10 }, (_, octave) => NATURAL_PITCH_CLASSES.map((pitch, index) => ({ pitch: (octave + 1) * 12 + pitch, step: steps[index], octave }))).flat()
 const escapeXml = (text: string) => text.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F]/g, '').replace(/[&<>"']/g, char => '&' + Object.keys(xmlEntities).find(key => xmlEntities[key] === char) + ';')
-const pitchXml = (pitch: number, unpitched: boolean) => {
-  const position = naturalPitches.reduce((best, item) => Math.abs(pitch - item.pitch) < Math.abs(pitch - best.pitch) ? item : best)
-  if (unpitched) return '<unpitched><display-step>' + position.step + '</display-step><display-octave>' + position.octave + '</display-octave></unpitched>'
-  const alter = (pitch - position.pitch).toFixed(9)
-  return '<pitch><step>' + position.step + '</step><alter>' + alter + '</alter><octave>' + position.octave + '</octave></pitch>'
+type NoteSpelling = ReturnType<typeof spelledNotePitch>
+
+const pitchXml = (midi: number, unpitched: boolean, spelling: NoteSpelling) => {
+  const resolved = spelling ?? naturalPitches.reduce((best, item) => Math.abs(midi - item.pitch) < Math.abs(midi - best.pitch) ? item : best)
+  const step = resolved.step
+  const octave = Math.max(0, Math.min(9, resolved.octave))
+  if (unpitched) return '<unpitched><display-step>' + step + '</display-step><display-octave>' + octave + '</display-octave></unpitched>'
+  const alter = (midi - ((octave + 1) * 12 + NATURAL_PITCH_CLASSES[steps.indexOf(step)])).toFixed(9)
+  return '<pitch><step>' + step + '</step><alter>' + alter + '</alter><octave>' + octave + '</octave></pitch>'
 }
 
 interface TimedNote {
@@ -329,7 +333,7 @@ function isDrumTrack(track: Track): boolean {
   return track.type === 'drum' || (track.instrument.kind === 'sf2' && track.instrument.bank === 128)
 }
 
-function measureXml(segments: ScoreSegment[], length: number, track: Track, partId: string): string {
+function measureXml(segments: ScoreSegment[], length: number, track: Track, partId: string, spell: (note: JiNote) => NoteSpelling): string {
   const rest = (duration: number, voice: number) => '<note><rest' + (duration === length && voice === 1 ? ' measure="yes"' : '') + '/><duration>' + durationValue(duration) + '</duration><voice>' + voice + '</voice></note>'
   if (!segments.length) return rest(length, 1)
   const voices = new Map<number, ScoreSegment[]>()
@@ -347,7 +351,7 @@ function measureXml(segments: ScoreSegment[], length: number, track: Track, part
       group.notes.forEach(({ note, end, tieStart, tieStop }, index) => {
         const pitch = drum ? drumVoiceForNote(track, note).midi : 69 + 12 * Math.log2(note.frequency / 440)
         const ties = (tag: 'tie' | 'tied') => (tieStop ? '<' + tag + ' type="stop"/>' : '') + (tieStart ? '<' + tag + ' type="start"/>' : '')
-        body.push('<note dynamics="' + (note.velocity * 12700 / 90).toFixed(4) + '">' + (index ? '<chord/>' : '') + pitchXml(pitch, drum)
+        body.push('<note dynamics="' + (note.velocity * 12700 / 90).toFixed(4) + '">' + (index ? '<chord/>' : '') + pitchXml(pitch, drum, spell(note))
           + '<duration>' + durationValue(end - group.start) + '</duration>' + ties('tie')
           + (drum ? '<instrument id="' + partId + 'D' + pitch + '"/>' : '') + '<voice>' + voice + '</voice>'
           + (tieStart || tieStop ? '<notations>' + ties('tied') + '</notations>' : '') + '</note>')
@@ -369,12 +373,15 @@ export function exportMusicXml(project: JiProject): string {
   const sources = project.tracks.filter(track => track.type !== 'audio')
   if (!sources.length) throw new Error('没有可导出的乐谱轨道')
   let measureCount = 1
+  const pitches = tuningPitches(project)
   const parts = sources.map((track, index) => {
     const id = 'P' + (index + 1)
     const notes = track.notes.filter(note => !note.muted && !note.ghost && note.frequency > 0 && Number.isFinite(note.frequency))
     const measures = splitIntoMeasures(notes, measureTicks, ticksPerBeat)
     for (const number of measures.keys()) measureCount = Math.max(measureCount, number + 1)
     const drum = isDrumTrack(track)
+    const notesById = new Map(track.notes.map(note => [note.id, note]))
+    const spell = (note: JiNote) => drum ? undefined : spelledNotePitch(note, notesById, project, note.frequency, pitches)
     const drums = new Set(drum ? notes.map(note => drumVoiceForNote(track, note).midi) : [])
     const program = Math.max(0, Math.min(127, Math.round(track.instrument.midiProgram ?? track.instrument.programIndex))) + 1
     const instrument = (instrumentId: string, name: string) => '<score-instrument id="' + instrumentId + '"><instrument-name>' + escapeXml(name) + '</instrument-name></score-instrument>'
@@ -382,15 +389,15 @@ export function exportMusicXml(project: JiProject): string {
     const midi = '<midi-instrument id="' + id + 'I">' + (drum ? '<midi-channel>10</midi-channel>' : '')
       + (track.instrument.midiBank === undefined ? '' : '<midi-bank>' + (track.instrument.midiBank + 1) + '</midi-bank>')
       + '<midi-program>' + program + '</midi-program></midi-instrument>' + [...drums].map(key => '<midi-instrument id="' + id + 'D' + key + '"><midi-channel>10</midi-channel><midi-unpitched>' + (key + 1) + '</midi-unpitched></midi-instrument>').join('')
-    return { id, track, measures, definition: '<score-part id="' + id + '"><part-name>' + escapeXml(track.name) + '</part-name>' + instruments + midi + '</score-part>' }
+    return { id, track, measures, spell, definition: '<score-part id="' + id + '"><part-name>' + escapeXml(track.name) + '</part-name>' + instruments + midi + '</score-part>' }
   })
   const header = '<attributes><divisions>' + divisions + '</divisions><time><beats>' + top + '</beats><beat-type>' + bottom + '</beat-type></time></attributes>'
   const bpm = project.bpm.toFixed(8)
   const direction = '<direction><direction-type><metronome><beat-unit>quarter</beat-unit><per-minute>' + bpm + '</per-minute></metronome></direction-type><sound tempo="' + bpm + '"/></direction>'
-  const playback = parts.map(({ id, track, measures }, partIndex) => {
+  const playback = parts.map(({ id, track, measures, spell }, partIndex) => {
     const body = Array.from({ length: measureCount }, (_, index) => '<measure number="' + (index + 1) + '">\n'
       + (index === 0 ? header + (partIndex === 0 ? direction : '') + '\n' : '')
-      + measureXml(measures.get(index) ?? [], measureTicks, track, id) + '\n</measure>').join('\n')
+      + measureXml(measures.get(index) ?? [], measureTicks, track, id, spell) + '\n</measure>').join('\n')
     return '<part id="' + id + '">\n' + body + '\n</part>'
   })
   return ['<?xml version="1.0" encoding="UTF-8"?>',
