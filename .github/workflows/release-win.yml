@@ -1,0 +1,78 @@
+name: Release Windows Slim Installer
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to build and attach installer to (e.g. v2.0.0)'
+        required: true
+        default: 'v2.0.0'
+
+permissions:
+  contents: write
+
+jobs:
+  build-win-installer:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: desktop
+    steps:
+      - name: Determine target tag
+        id: meta
+        shell: pwsh
+        run: |
+          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            $tag = "${{ inputs.tag }}"
+          } else {
+            $tag = "${{ github.ref_name }}"
+          }
+          echo "tag=$tag" >> $env:GITHUB_OUTPUT
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
+          lfs: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: desktop/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build slim Windows NSIS installer
+        run: npm run dist:win
+
+      - name: Verify installer artifact & compute SHA-256
+        id: artifact
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem release\JI-DAW-Setup-*.exe | Select-Object -First 1
+          if (-not $exe) { throw "Installer exe not found in desktop/release" }
+          $hash = (Get-FileHash $exe.FullName -Algorithm SHA256).Hash
+          $mb = [math]::Round($exe.Length / 1MB, 2)
+          Write-Host "Built $($exe.Name) ($mb MB) SHA256=$hash"
+          echo "path=$($exe.FullName)" >> $env:GITHUB_OUTPUT
+          echo "name=$($exe.Name)" >> $env:GITHUB_OUTPUT
+          echo "sha256=$hash" >> $env:GITHUB_OUTPUT
+
+      - name: Ensure Release exists and upload installer
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $exePath = "${{ steps.artifact.outputs.path }}"
+          gh release view $tag 2>$null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $tag --title "JI-DAW $tag — Windows 精简安装版" --generate-notes
+          }
+          gh release upload $tag $exePath --clobber
