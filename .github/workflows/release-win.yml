@@ -17,9 +17,6 @@ permissions:
 jobs:
   build-win-installer:
     runs-on: windows-latest
-    defaults:
-      run:
-        working-directory: desktop
     steps:
       - name: Determine target tag
         id: meta
@@ -46,13 +43,16 @@ jobs:
           cache-dependency-path: desktop/package-lock.json
 
       - name: Install dependencies
+        working-directory: desktop
         run: npm ci
 
       - name: Build slim Windows NSIS installer
+        working-directory: desktop
         run: npm run dist:win
 
       - name: Verify installer artifact & compute SHA-256
         id: artifact
+        working-directory: desktop
         shell: pwsh
         run: |
           $exe = Get-ChildItem release\JI-DAW-Setup-*.exe | Select-Object -First 1
