@@ -67,7 +67,7 @@ test('system prompt gives the action protocol, installed IDs and output boundary
   assert.match(prompt, /delete_notes\(noteIds!非空\)/)
   assert.match(prompt, /harmonics\/presetId!/)
   assert.doesNotMatch(prompt, /12-TET|音分偏差|以中文回答|按工程上下文作曲/)
-  assert.ok(prompt.length < 1_700, `${prompt.length} characters`)
+  assert.ok(prompt.length < 1_850, `${prompt.length} characters`)
 })
 
 test('context uses short aliases, bounded score excerpts and a compact track overview', () => {

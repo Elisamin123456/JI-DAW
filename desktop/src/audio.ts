@@ -2,8 +2,8 @@ import { createSF2Player, type SF2Player, type SF2Program } from '@gwegash/sf2-p
 import { DRUM_VOICES, drumVoice, drumVoiceForNote, midiDrumVoice, scheduleDrumHit, type DrumVoice } from './drums'
 import { sf2PercussionMaps } from './sf2-percussion'
 import { BUNDLED_SOUNDFONTS, type BundledSoundfontId } from './soundfonts'
-import { scheduleSynthVoice, synthPreset } from './synth'
-import { meter, meterPulses, projectBarsForContent, swungNoteRange } from './timing'
+import { buildLegatoPhrases, computeNoteArticulations, scheduleSynthVoice, synthPreset, type SynthArticulation } from './synth'
+import { beatToSeconds, projectBarsForContent, projectMeterPulses, projectTotalBeats, secondsToBeat, swungNoteRange } from './timing'
 import { TimeIndex } from './viewport-index'
 import { applyMasterBus, createTrackBus, drumLevel, masterSettings, trackTailSeconds, updateTrackBus, type TrackBus } from './mixer'
 import type { AudioClip, JiNote, JiProject, MasterSettings, Track } from './types'
@@ -62,7 +62,10 @@ const BUILTIN_DEFINITIONS: Record<string, BuiltinDefinition> = {
   }
 }
 
-type PlaybackEvent = { track: Track; start: number; end: number } & ({ note: JiNote } | { clip: AudioClip })
+type PlaybackEvent = { track: Track; start: number; end: number } & (
+  | { note: JiNote; articulation?: SynthArticulation }
+  | { clip: AudioClip }
+)
 
 interface LoadedFont {
   percussion: Map<string, DrumVoice[]>
@@ -109,14 +112,41 @@ function validateSf2(bytes: Uint8Array): void {
   if (text(0) !== 'RIFF' || text(8) !== 'sfbk') throw new Error('文件不是有效的 SoundFont 2（RIFF/sfbk）')
 }
 
-function scheduleSf2(player: ExactSF2Player, midi: number, velocity: number, start: number, end: number, destination?: AudioNode, elapsed = 0): void {
+function scheduleSf2(player: ExactSF2Player, midi: number, velocity: number, start: number, end: number, destination?: AudioNode, elapsed = 0, articulation?: SynthArticulation): void {
   const key = Math.max(0, Math.min(127, Math.round(midi)))
-  const voiceId = player.noteOnExact(key, midi, velocity, start, destination, elapsed, end - start + elapsed)
-  if (end >= start) player.noteOffVoice(voiceId, end)
+  const effectiveEnd = articulation?.legatoOut ? end + .010 : end
+  const voiceId = player.noteOnExact(key, midi, velocity, start, destination, elapsed, effectiveEnd - start + elapsed)
+  if (effectiveEnd >= start) player.noteOffVoice(voiceId, effectiveEnd)
 }
 
 function sf2Velocity(velocity: number): number {
   return Math.max(1, Math.min(127, Math.round(velocity * 127)))
+}
+
+export interface SpectrumSnapshot {
+  sampleRate: number
+  fftSize: number
+  minDecibels: number
+  maxDecibels: number
+  /** 对数分贝谱（长度 = fftSize / 2），对应频率 f(i) = i * sampleRate / fftSize。 */
+  bins: Float32Array
+  /** 当前频谱中能量最强的若干峰值频率（Hz, dB），供未来频谱仪/音网分析工具直接消费。 */
+  peaks: Array<{ frequency: number; db: number }>
+}
+
+export function extractSpectrumPeaks(bins: Float32Array, sampleRate: number, fftSize: number, maxPeaks = 8, floorDb = -72): Array<{ frequency: number; db: number }> {
+  const binHz = sampleRate / fftSize
+  const peaks: Array<{ frequency: number; db: number }> = []
+  for (let i = 2; i < bins.length - 1; i++) {
+    const db = bins[i]
+    if (db < floorDb || db < bins[i - 1] || db <= bins[i + 1]) continue
+    const alpha = bins[i - 1], beta = db, gamma = bins[i + 1]
+    const denom = alpha - 2 * beta + gamma
+    const delta = Math.abs(denom) > 1e-6 ? Math.max(-0.5, Math.min(0.5, 0.5 * (alpha - gamma) / denom)) : 0
+    peaks.push({ frequency: (i + delta) * binHz, db })
+  }
+  peaks.sort((a, b) => b.db - a.db)
+  return peaks.slice(0, maxPeaks)
 }
 
 export class AudioEngine {
@@ -127,6 +157,9 @@ export class AudioEngine {
   private masterAnalyserR: AnalyserNode | null = null
   private masterMeterBufL: Float32Array<ArrayBuffer> | null = null
   private masterMeterBufR: Float32Array<ArrayBuffer> | null = null
+  private masterSpectrumAnalyser: AnalyserNode | null = null
+  private masterSpectrumBuf: Float32Array<ArrayBuffer> | null = null
+  private trackSpectrumAnalysers = new Map<string, { analyser: AnalyserNode; buffer: Float32Array<ArrayBuffer> }>()
   private currentBpm = 120
   private currentMaster: MasterSettings = masterSettings({})
   private buses = new Map<string, TrackBus>()
@@ -206,6 +239,61 @@ export class AudioEngine {
     }
   }
 
+  /** 实时读取主总线 FFT 频谱快照（懒挂载 2048 点分析器，未调用时零额外开销）。 */
+  readMasterSpectrum(fftSize = 2048): SpectrumSnapshot | null {
+    if (!this.context || !this.masterGain) return null
+    if (!this.masterSpectrumAnalyser || this.masterSpectrumAnalyser.fftSize !== fftSize) {
+      this.masterSpectrumAnalyser?.disconnect()
+      const analyser = this.context.createAnalyser()
+      analyser.fftSize = fftSize
+      analyser.smoothingTimeConstant = .78
+      analyser.minDecibels = -96
+      analyser.maxDecibels = -6
+      this.masterGain.connect(analyser)
+      this.masterSpectrumAnalyser = analyser
+      this.masterSpectrumBuf = new Float32Array(new ArrayBuffer(analyser.frequencyBinCount * 4))
+    }
+    const analyser = this.masterSpectrumAnalyser
+    const bins = this.masterSpectrumBuf!
+    analyser.getFloatFrequencyData(bins)
+    return {
+      sampleRate: this.context.sampleRate,
+      fftSize: analyser.fftSize,
+      minDecibels: analyser.minDecibels,
+      maxDecibels: analyser.maxDecibels,
+      bins,
+      peaks: extractSpectrumPeaks(bins, this.context.sampleRate, analyser.fftSize)
+    }
+  }
+
+  /** 实时读取指定轨道的 FFT 频谱快照（供未来频谱仪与音网分析工具调用）。 */
+  readTrackSpectrum(trackId: string, fftSize = 2048): SpectrumSnapshot | null {
+    if (!this.context) return null
+    const bus = this.buses.get(trackId)
+    if (!bus) return null
+    let entry = this.trackSpectrumAnalysers.get(trackId)
+    if (!entry || entry.analyser.fftSize !== fftSize) {
+      entry?.analyser.disconnect()
+      const analyser = this.context.createAnalyser()
+      analyser.fftSize = fftSize
+      analyser.smoothingTimeConstant = .78
+      analyser.minDecibels = -96
+      analyser.maxDecibels = -6
+      bus.panner.connect(analyser)
+      entry = { analyser, buffer: new Float32Array(new ArrayBuffer(analyser.frequencyBinCount * 4)) }
+      this.trackSpectrumAnalysers.set(trackId, entry)
+    }
+    entry.analyser.getFloatFrequencyData(entry.buffer)
+    return {
+      sampleRate: this.context.sampleRate,
+      fftSize: entry.analyser.fftSize,
+      minDecibels: entry.analyser.minDecibels,
+      maxDecibels: entry.analyser.maxDecibels,
+      bins: entry.buffer,
+      peaks: extractSpectrumPeaks(entry.buffer, this.context.sampleRate, entry.analyser.fftSize)
+    }
+  }
+
   async resume(): Promise<void> {
     const context = this.getContext()
     if (context.state === 'suspended') await context.resume()
@@ -252,6 +340,8 @@ export class AudioEngine {
     for (const [id, bus] of this.buses) {
       if (!ids.has(id)) {
         for (const node of bus.nodes) node.disconnect()
+        this.trackSpectrumAnalysers.get(id)?.analyser.disconnect()
+        this.trackSpectrumAnalysers.delete(id)
         for (const node of this.drumBuses.get(id)?.values() ?? []) node.disconnect()
         this.drumBuses.delete(id); this.buses.delete(id)
         const font = this.fonts.get(id)
@@ -406,7 +496,7 @@ export class AudioEngine {
     return load
   }
 
-  private sampledNoteOn(track: Track, note: JiNote, at: number, duration: number, id: string): boolean {
+  private sampledNoteOn(track: Track, note: JiNote, at: number, duration: number, id: string, articulation?: SynthArticulation): boolean {
     const buffers = this.builtinBuffers.get(id)
     const definition = BUILTIN_DEFINITIONS[id]
     if (!buffers?.size || !definition) return false
@@ -418,17 +508,24 @@ export class AudioEngine {
     source.buffer = buffers.get(sampleMidi)!
     source.playbackRate.setValueAtTime(2 ** ((midi - sampleMidi) / 12), at)
     const peak = Math.max(0.0001, Math.min(note.velocity, 1.25))
+    const isOrgan = id === 'vcsl-pipeorgan-rode'
+    const releaseSec = isOrgan && articulation?.legatoOut
+      ? .018
+      : isOrgan && articulation?.gapAfterSec !== undefined
+        ? Math.max(.022, Math.min(definition.release, articulation.gapAfterSec * .78))
+        : definition.release
     envelope.gain.setValueAtTime(peak, at)
-    envelope.gain.setValueAtTime(peak, at + Math.max(.01, duration))
-    envelope.gain.exponentialRampToValueAtTime(.0001, at + duration + definition.release)
+    envelope.gain.setValueAtTime(peak, at + Math.max(.005, duration))
+    if (isOrgan && articulation?.legatoOut) envelope.gain.linearRampToValueAtTime(.0001, at + duration + releaseSec)
+    else envelope.gain.exponentialRampToValueAtTime(.0001, at + duration + releaseSec)
     source.connect(envelope); envelope.connect(this.busFor(track).input)
-    source.start(at); source.stop(at + duration + definition.release + .05)
+    source.start(at); source.stop(at + duration + releaseSec + .05)
     this.activeSources.add(source)
     source.onended = () => { source.disconnect(); envelope.disconnect(); this.activeSources.delete(source) }
     return true
   }
 
-  private noteOn(track: Track, note: JiNote, at: number, duration: number): void {
+  private noteOn(track: Track, note: JiNote, at: number, duration: number, articulation?: SynthArticulation): void {
     if (note.muted || note.ghost || note.velocity <= 0 || duration <= 0) return
     const context = this.getContext()
     if (track.type === 'drum' && track.instrument.kind !== 'sf2') {
@@ -442,12 +539,12 @@ export class AudioEngine {
     const font = this.fonts.get(track.id)
     if (track.instrument.kind === 'sf2' && font) {
       const velocity = sf2Velocity(note.velocity)
-      scheduleSf2(font.player, midi, velocity, at, at + duration, drum ? this.drumInput(track, drum.id, font) : undefined)
+      scheduleSf2(font.player, midi, velocity, at, at + duration, drum ? this.drumInput(track, drum.id, font) : undefined, 0, drum ? undefined : articulation)
       return
     }
     if (track.instrument.kind === 'sf2') return
-    if (track.instrument.kind === 'builtin' && track.instrument.builtinId && this.sampledNoteOn(track, note, at, duration, track.instrument.builtinId)) return
-    const voice = scheduleSynthVoice(context, this.busFor(track).input, note.frequency, note.velocity, at, duration, track.instrument.synthId)
+    if (track.instrument.kind === 'builtin' && track.instrument.builtinId && this.sampledNoteOn(track, note, at, duration, track.instrument.builtinId, articulation)) return
+    const voice = scheduleSynthVoice(context, this.busFor(track).input, note.frequency, note.velocity, at, duration, track.instrument.synthId, 0, articulation)
     let remaining = voice.sources.length
     for (const source of voice.sources) {
       this.activeSources.add(source)
@@ -458,18 +555,22 @@ export class AudioEngine {
     }
   }
 
-  private audioClipOn(track: Track, clip: AudioClip, fromBeat: number, windowEndBeat: number, projectEndBeat: number, startAt: number, beatSeconds: number, includeOverlaps: boolean): void {
+  private audioClipOn(track: Track, clip: AudioClip, fromBeat: number, windowEndBeat: number, projectEndBeat: number, startAt: number, includeOverlaps: boolean, project: JiProject): void {
     const buffer = this.audioBuffers.get(clip.id)
     if (!buffer) return
     const offsetSeconds = Math.max(0, clip.offsetSeconds || 0)
     const availableSeconds = Math.max(0, buffer.duration - offsetSeconds)
-    const clipEndBeat = clip.beat + availableSeconds / beatSeconds
+    const clipStartSec = beatToSeconds(project, clip.beat)
+    const clipEndBeat = secondsToBeat(project, clipStartSec + availableSeconds)
     const startsInWindow = clip.beat >= fromBeat - 1e-7 && clip.beat < windowEndBeat - 1e-7
     const overlapsStart = includeOverlaps && clip.beat < fromBeat - 1e-7 && clipEndBeat > fromBeat + 1e-7
     if (availableSeconds <= 0 || (!startsInWindow && !overlapsStart)) return
     const overlapStart = Math.max(clip.beat, fromBeat)
-    const sourceOffset = offsetSeconds + (overlapStart - clip.beat) * beatSeconds
-    const duration = Math.min(buffer.duration - sourceOffset, (projectEndBeat - overlapStart) * beatSeconds)
+    const overlapStartSec = beatToSeconds(project, overlapStart)
+    const fromSec = beatToSeconds(project, fromBeat)
+    const projectEndSec = beatToSeconds(project, projectEndBeat)
+    const sourceOffset = offsetSeconds + Math.max(0, overlapStartSec - clipStartSec)
+    const duration = Math.min(buffer.duration - sourceOffset, projectEndSec - overlapStartSec)
     if (duration <= 0) return
     const context = this.getContext()
     const source = context.createBufferSource()
@@ -478,7 +579,7 @@ export class AudioEngine {
     clipGain.gain.value = Math.max(0, Math.min(clip.gain ?? 1, 2))
     source.connect(clipGain)
     clipGain.connect(this.busFor(track).input)
-    const at = startAt + (overlapStart - fromBeat) * beatSeconds
+    const at = startAt + (overlapStartSec - fromSec)
     source.start(at, sourceOffset, duration)
     source.stop(at + duration + .01)
     this.activeSources.add(source)
@@ -508,7 +609,7 @@ export class AudioEngine {
     onStatus?.('检查工程与音源…')
     const sampleRate = 44100
     const bars = projectBarsForContent(project, project.bars, clip => this.audioBuffers.get(clip.id)?.duration ?? clip.sourceDuration)
-    const endLimit = bars * meter(project.signature).barLength
+    const endLimit = projectTotalBeats({ ...project, bars })
     const beatSeconds = 60 / project.bpm
     if (!Number.isFinite(endLimit) || endLimit <= 0 || !Number.isFinite(beatSeconds) || beatSeconds <= 0) throw new Error('工程速度或长度无效')
     const anySolo = project.tracks.some(track => track.solo)
@@ -517,34 +618,77 @@ export class AudioEngine {
       && (!this.fonts.has(track.id) || track.instrument.missing)
       && track.notes.some(note => !note.muted && !note.ghost && note.beat < endLimit && note.beat + note.duration > 0))
     if (missingFonts.length) throw new Error(`缺少 SF2 音源：\n${missingFonts.map(track => `轨道「${track.name}」：${track.instrument.name} · ${track.instrument.programName || `预置 ${track.instrument.programIndex}`}`).join('\n')}\n请点击“重新定位 SF2”，选择音源文件后重试。`)
-    const notes = tracks.flatMap(track => (track.type ?? 'instrument') === 'audio' ? [] : track.notes.flatMap(note => {
-      if (note.muted || note.ghost || note.velocity <= 0) return []
-      const swung = swungNoteRange(note.beat, note.duration, project)
-      const startBeat = Math.max(0, swung.start)
-      const endBeat = Math.min(endLimit, swung.end)
-      if (!Number.isFinite(startBeat) || !Number.isFinite(endBeat) || endBeat <= startBeat) return []
-      if (track.type !== 'drum' && (!Number.isFinite(note.frequency) || note.frequency <= 0)) throw new Error(`轨道「${track.name}」包含无效音高`)
-      if (!Number.isFinite(note.velocity)) throw new Error(`轨道「${track.name}」包含无效力度`)
-      const midi = track.type === 'drum' ? drumVoiceForNote(track, note).midi : 69 + 12 * Math.log2(note.frequency / 440)
-      let release = synthPreset(track.instrument.synthId).release + .06
-      if (track.type === 'drum' && track.instrument.kind !== 'sf2') release = track.instrument.synthId === 'fc-noise-8' && drumVoice(note.drumId).id === 'kick' ? 1.16 : drumVoice(note.drumId).duration + .01
-      else if (track.instrument.kind === 'builtin') release = (BUILTIN_DEFINITIONS[track.instrument.builtinId || '']?.release ?? 1.25) + .05
-      else if (track.instrument.kind === 'sf2') {
-        const font = this.fonts.get(track.id)
-        if (!font) throw new Error(`请先为轨道「${track.name}」加载 SF2 音源`)
-        release = font.player.releaseSeconds(Math.max(0, Math.min(127, Math.round(midi))), sf2Velocity(note.velocity))
+    const notes = tracks.flatMap(track => {
+      if ((track.type ?? 'instrument') === 'audio') return []
+      const rawTrackNotes = track.notes.flatMap(note => {
+        if (note.muted || note.ghost || note.velocity <= 0) return []
+        const swung = swungNoteRange(note.beat, note.duration, project)
+        const startBeat = Math.max(0, swung.start)
+        const endBeat = Math.min(endLimit, swung.end)
+        if (!Number.isFinite(startBeat) || !Number.isFinite(endBeat) || endBeat <= startBeat) return []
+        if (track.type !== 'drum' && (!Number.isFinite(note.frequency) || note.frequency <= 0)) throw new Error(`轨道「${track.name}」包含无效音高`)
+        if (!Number.isFinite(note.velocity)) throw new Error(`轨道「${track.name}」包含无效力度`)
+        const midi = track.type === 'drum' ? drumVoiceForNote(track, note).midi : 69 + 12 * Math.log2(note.frequency / 440)
+        let release = synthPreset(track.instrument.synthId).release + .06
+        if (track.type === 'drum' && track.instrument.kind !== 'sf2') release = track.instrument.synthId === 'fc-noise-8' && drumVoice(note.drumId).id === 'kick' ? 1.16 : drumVoice(note.drumId).duration + .01
+        else if (track.instrument.kind === 'builtin') release = (BUILTIN_DEFINITIONS[track.instrument.builtinId || '']?.release ?? 1.25) + .05
+        else if (track.instrument.kind === 'sf2') {
+          const font = this.fonts.get(track.id)
+          if (!font) throw new Error(`请先为轨道「${track.name}」加载 SF2 音源`)
+          release = font.player.releaseSeconds(Math.max(0, Math.min(127, Math.round(midi))), sf2Velocity(note.velocity)) + .02
+        }
+        const start = beatToSeconds(project, startBeat), end = beatToSeconds(project, endBeat)
+        return [{ track, note, midi, start, end, release }]
+      })
+      if (track.type !== 'drum' && track.instrument.kind === 'synth') {
+        const preset = synthPreset(track.instrument.synthId)
+        if (!preset.silent && !preset.harpsichordModel && !preset.pluckModel && preset.sustain >= .35 && rawTrackNotes.length > 1) {
+          const maxSpan = preset.aulosWaveguide ? 2 ** (7 / 12) : Infinity
+          const phrases = buildLegatoPhrases(
+            rawTrackNotes.map(item => ({ frequency: item.note.frequency, startSec: item.start, endSec: item.end, velocity: item.note.velocity })),
+            maxSpan
+          )
+          return phrases.map(phrase => {
+            const lead = rawTrackNotes[phrase.leadIndex]
+            return {
+              track: lead.track,
+              note: lead.note,
+              midi: lead.midi,
+              start: phrase.startSec,
+              end: phrase.endSec,
+              articulation: phrase.articulation as SynthArticulation | undefined,
+              audibleEnd: phrase.endSec + lead.release + trackTailSeconds(track, project.bpm)
+            }
+          })
+        }
       }
-      const start = startBeat * beatSeconds, end = endBeat * beatSeconds
-      return [{ track, note, midi, start, end, audibleEnd: (track.type === 'drum' && track.instrument.kind !== 'sf2' ? start : end) + release + trackTailSeconds(track, project.bpm) }]
-    })).sort((a, b) => a.start - b.start)
+      const articulations = track.type === 'drum'
+        ? undefined
+        : computeNoteArticulations(rawTrackNotes.map(item => ({ frequency: item.note.frequency, startSec: item.start, endSec: item.end })))
+      return rawTrackNotes.map((item, index) => {
+        const art = articulations?.[index]
+        const end = art ? art.effectiveEndSec : item.end
+        return {
+          track: item.track,
+          note: item.note,
+          midi: item.midi,
+          start: item.start,
+          end,
+          articulation: art,
+          audibleEnd: (track.type === 'drum' && track.instrument.kind !== 'sf2' ? item.start : end) + item.release + trackTailSeconds(track, project.bpm)
+        }
+      })
+    }).sort((a, b) => a.start - b.start)
+    const endLimitSeconds = beatToSeconds(project, endLimit)
     const clips = tracks.flatMap(track => (track.type ?? 'instrument') !== 'audio' ? [] : (track.audioClips ?? []).flatMap(clip => {
       if (clip.beat >= endLimit) return []
       const buffer = this.audioBuffers.get(clip.id)
       if (!buffer) throw new Error(`请先为轨道「${track.name}」重新加载音频「${clip.name}」`)
-      const skipped = Math.max(0, -clip.beat * beatSeconds)
-      const start = Math.max(0, clip.beat * beatSeconds)
+      const rawStart = beatToSeconds(project, clip.beat)
+      const skipped = Math.max(0, -rawStart)
+      const start = Math.max(0, rawStart)
       const sourceOffset = Math.max(0, clip.offsetSeconds || 0) + skipped
-      const duration = Math.min(buffer.duration - sourceOffset, endLimit * beatSeconds - start)
+      const duration = Math.min(buffer.duration - sourceOffset, endLimitSeconds - start)
       return duration > 0 ? [{ track, clip, buffer, sourceOffset, start, end: start + duration }] : []
     }))
     if (!notes.length && !clips.length) throw new Error('工程中没有可导出的音频内容')
@@ -619,7 +763,7 @@ export class AudioEngine {
 
   private async renderSection(
     tracks: Track[],
-    notes: Array<{ track: Track; note: JiNote; midi: number; start: number; end: number }>,
+    notes: Array<{ track: Track; note: JiNote; midi: number; start: number; end: number; articulation?: SynthArticulation }>,
     clips: Array<{ track: Track; clip: AudioClip; buffer: AudioBuffer; sourceOffset: number; start: number; end: number }>,
     banks: Map<string, ExactSF2Player>,
     renderStart: number, renderEnd: number, sampleRate: number, bpm: number, master: MasterSettings, signal?: AbortSignal, onTime?: (seconds: number) => void
@@ -654,7 +798,7 @@ export class AudioEngine {
         }
       }
       let scheduled = 0
-      for (const { track, note, midi, start: absoluteStart, end } of notes) {
+      for (const { track, note, midi, start: absoluteStart, end, articulation } of notes) {
         signal?.throwIfAborted()
         if (scheduled++ % 64 === 0) await new Promise<void>(resolve => setTimeout(resolve, 0))
         const start = Math.max(0, absoluteStart - renderStart), elapsed = Math.max(0, renderStart - absoluteStart)
@@ -670,24 +814,36 @@ export class AudioEngine {
           const hit = scheduleDrumHit(context, drumGain!, note.drumId, note.velocity, start, track.instrument.synthId, sampleElapsed)
           connectSource(hit.source, [hit.gain]); continue
         }
-        if (font) { scheduleSf2(font, midi, sf2Velocity(note.velocity), start, start + duration - sampleElapsed, drumGain, sampleElapsed); continue }
+        if (font) { scheduleSf2(font, midi, sf2Velocity(note.velocity), start, start + duration - sampleElapsed, drumGain, sampleElapsed, track.type === 'drum' ? undefined : articulation); continue }
         const id = track.instrument.kind === 'builtin' ? track.instrument.builtinId : undefined
         const buffers = id ? this.builtinBuffers.get(id) : undefined, definition = id ? BUILTIN_DEFINITIONS[id] : undefined
         if (buffers?.size && definition) {
           const sampleMidi = [...buffers.keys()].reduce((best, key) => Math.abs(key - midi) < Math.abs(best - midi) ? key : best)
           const source = context.createBufferSource(), envelope = context.createGain()
           source.buffer = buffers.get(sampleMidi)!; source.playbackRate.value = 2 ** ((midi - sampleMidi) / 12)
-          const offset = sampleElapsed * source.playbackRate.value, releaseEnd = start + duration + definition.release - elapsed
+          const isOrgan = id === 'vcsl-pipeorgan-rode'
+          const releaseSec = isOrgan && articulation?.legatoOut
+            ? .018
+            : isOrgan && articulation?.gapAfterSec !== undefined
+              ? Math.max(.022, Math.min(definition.release, articulation.gapAfterSec * .78))
+              : definition.release
+          const offset = sampleElapsed * source.playbackRate.value, releaseEnd = start + duration + releaseSec - elapsed
           if (offset >= source.buffer.duration || releaseEnd <= start) continue
           const peak = Math.max(.0001, Math.min(note.velocity, 1.25))
-          const releaseProgress = Math.max(0, (elapsed - duration) / definition.release)
-          envelope.gain.setValueAtTime(peak * (.0001 / peak) ** releaseProgress, start)
-          if (elapsed <= duration) envelope.gain.setValueAtTime(peak, Math.min(releaseEnd, start + Math.max(.01, duration) - elapsed))
-          envelope.gain.exponentialRampToValueAtTime(.0001, releaseEnd)
+          const releaseProgress = Math.min(1, Math.max(0, (elapsed - duration) / releaseSec))
+          if (isOrgan && articulation?.legatoOut) {
+            envelope.gain.setValueAtTime(Math.max(.0001, peak * (1 - releaseProgress)), start)
+            if (elapsed <= duration) envelope.gain.setValueAtTime(peak, Math.min(releaseEnd, start + Math.max(.005, duration) - elapsed))
+            envelope.gain.linearRampToValueAtTime(.0001, releaseEnd)
+          } else {
+            envelope.gain.setValueAtTime(peak * (.0001 / peak) ** releaseProgress, start)
+            if (elapsed <= duration) envelope.gain.setValueAtTime(peak, Math.min(releaseEnd, start + Math.max(.005, duration) - elapsed))
+            envelope.gain.exponentialRampToValueAtTime(.0001, releaseEnd)
+          }
           source.connect(envelope); envelope.connect(bus); source.start(start, offset); source.stop(releaseEnd + .05)
           connectSource(source, [envelope]); continue
         }
-        const voice = scheduleSynthVoice(context, bus, note.frequency, note.velocity, start, duration, track.instrument.synthId, elapsed)
+        const voice = scheduleSynthVoice(context, bus, note.frequency, note.velocity, start, duration, track.instrument.synthId, elapsed, articulation)
         let remaining = voice.sources.length
         sources.push(...voice.sources); nodes.push(...voice.nodes)
         for (const source of voice.sources) source.onended = () => { source.disconnect(); if (--remaining === 0) for (const node of voice.nodes) node.disconnect() }
@@ -722,19 +878,62 @@ export class AudioEngine {
     }
   }
 
-  private playbackTimeline(project: JiProject, beatSeconds: number): TimeIndex<PlaybackEvent> {
+  private playbackTimeline(project: JiProject): TimeIndex<PlaybackEvent> {
     const events: PlaybackEvent[] = []
     for (const track of project.tracks) {
       if (track.type === 'audio') {
         for (const clip of track.audioClips ?? []) {
           const buffer = this.audioBuffers.get(clip.id)
           const length = (buffer?.duration ?? 0) - Math.max(0, clip.offsetSeconds || 0)
-          if (length > 0) events.push({ track, clip, start: clip.beat, end: clip.beat + length / beatSeconds })
+          if (length > 0) events.push({ track, clip, start: clip.beat, end: secondsToBeat(project, beatToSeconds(project, clip.beat) + length) })
         }
       } else {
+        const trackEvents: Array<{ track: Track; note: JiNote; start: number; end: number; articulation?: SynthArticulation }> = []
+        const playableIdx: number[] = []
+        const playableInputs: Array<{ frequency: number; startSec: number; endSec: number; velocity: number }> = []
         for (const note of track.notes) {
           const { start, end } = swungNoteRange(note.beat, note.duration, project)
-          events.push({ track, note, start, end })
+          const evIdx = trackEvents.length
+          trackEvents.push({ track, note, start, end })
+          if (track.type !== 'drum' && !note.muted && !note.ghost && note.velocity > 0 && end > start && Number.isFinite(note.frequency) && note.frequency > 0) {
+            playableIdx.push(evIdx)
+            playableInputs.push({
+              frequency: note.frequency,
+              startSec: beatToSeconds(project, start),
+              endSec: beatToSeconds(project, end),
+              velocity: note.velocity
+            })
+          }
+        }
+        const preset = track.instrument.kind === 'synth' ? synthPreset(track.instrument.synthId) : undefined
+        if (track.type !== 'drum' && preset && !preset.silent && !preset.harpsichordModel && !preset.pluckModel && preset.sustain >= .35 && playableInputs.length > 1) {
+          const maxSpan = preset.aulosWaveguide ? 2 ** (7 / 12) : Infinity
+          const phrases = buildLegatoPhrases(playableInputs, maxSpan)
+          const absorbed = new Set<number>(playableIdx)
+          for (const phrase of phrases) {
+            const evIdx = playableIdx[phrase.leadIndex]
+            absorbed.delete(evIdx)
+            const ev = trackEvents[evIdx]
+            ev.start = secondsToBeat(project, phrase.startSec)
+            ev.end = Math.max(ev.start + 1e-4, secondsToBeat(project, phrase.endSec))
+            ev.articulation = phrase.articulation
+          }
+          for (let i = 0; i < trackEvents.length; i++) {
+            if (!absorbed.has(i)) events.push(trackEvents[i])
+          }
+        } else {
+          if (playableInputs.length > 1) {
+            const computed = computeNoteArticulations(playableInputs)
+            for (let i = 0; i < computed.length; i++) {
+              const ev = trackEvents[playableIdx[i]]
+              const art = computed[i]
+              ev.articulation = art
+              if (art.legatoOut && Math.abs(art.effectiveEndSec - playableInputs[i].endSec) > 1e-6) {
+                ev.end = Math.max(ev.start + 1e-4, secondsToBeat(project, art.effectiveEndSec))
+              }
+            }
+          }
+          events.push(...trackEvents)
         }
       }
     }
@@ -742,10 +941,10 @@ export class AudioEngine {
   }
 
   private scheduleWindow(project: JiProject, fromBeat: number, windowEndBeat: number, startAt: number, includeOverlaps: boolean): void {
-    const beatSeconds = 60 / project.bpm
-    const projectEndBeat = project.bars * meter(project.signature).barLength
+    const fromSec = beatToSeconds(project, fromBeat)
+    const projectEndBeat = projectTotalBeats(project)
     const anySolo = project.tracks.some(track => track.solo)
-    const timeline = this.timeline ??= this.playbackTimeline(project, beatSeconds)
+    const timeline = this.timeline ??= this.playbackTimeline(project)
     const firstStart = fromBeat - 1e-7, lastStart = windowEndBeat - 1e-7
     const events = includeOverlaps ? timeline.overlapping(fromBeat, lastStart, false) : timeline.starting(firstStart, lastStart)
     for (const event of events) {
@@ -753,23 +952,44 @@ export class AudioEngine {
       if (track.muted || (anySolo && !track.solo) || start >= projectEndBeat || end <= fromBeat) continue
       if (start < firstStart && end <= fromBeat + 1e-7) continue
       if ('clip' in event) {
-        this.audioClipOn(track, event.clip, fromBeat, windowEndBeat, projectEndBeat, startAt, beatSeconds, includeOverlaps)
+        this.audioClipOn(track, event.clip, fromBeat, windowEndBeat, projectEndBeat, startAt, includeOverlaps, project)
       } else {
         const audibleStart = Math.max(start, fromBeat), audibleEnd = Math.min(end, projectEndBeat)
-        this.noteOn(track, event.note, startAt + (audibleStart - fromBeat) * beatSeconds, (audibleEnd - audibleStart) * beatSeconds)
+        const s0 = beatToSeconds(project, audibleStart), s1 = beatToSeconds(project, audibleEnd)
+        let art = event.articulation
+        // 若用户从连奏乐句中途直接按下播放，裁剪已过去的乐句步骤并保留剩余连续音符
+        if (includeOverlaps && start < fromBeat - 1e-6 && art?.phraseSteps?.length) {
+          const cutSec = s0 - beatToSeconds(project, start)
+          let active = art.phraseSteps[0]
+          const remaining = []
+          for (const step of art.phraseSteps) {
+            if (step.offsetSec <= cutSec + 1e-6) active = step
+            else remaining.push({ ...step, offsetSec: step.offsetSec - cutSec })
+          }
+          const firstDur = remaining.length ? remaining[0].offsetSec : Math.max(.005, s1 - s0)
+          const slicedSteps = [{ offsetSec: 0, durationSec: Math.max(.005, firstDur), frequency: active.frequency, velocity: active.velocity }, ...remaining]
+          art = { ...art, legatoIn: false, samePitchElapsedSec: undefined, slurElapsedSec: 0, phraseSteps: slicedSteps.length > 1 ? slicedSteps : undefined }
+          this.noteOn(track, { ...event.note, frequency: active.frequency, velocity: active.velocity }, startAt + (s0 - fromSec), Math.max(0.005, s1 - s0), art)
+          continue
+        }
+        // 若用户从连奏音起点直接按下播放，当前作为播放首音仍保留正常起音
+        if (includeOverlaps && start <= fromBeat + 1e-6 && art?.legatoIn) {
+          art = { ...art, legatoIn: false, samePitchElapsedSec: undefined, slurElapsedSec: 0 }
+        }
+        this.noteOn(track, event.note, startAt + (s0 - fromSec), Math.max(0.005, s1 - s0), art)
       }
     }
     if (project.metronome) {
-      for (const { beat, downbeat } of meterPulses(project.signature, fromBeat, windowEndBeat)) {
-        this.click(startAt + (beat - fromBeat) * beatSeconds, downbeat)
+      for (const { beat, downbeat } of projectMeterPulses(project, fromBeat, windowEndBeat)) {
+        this.click(startAt + (beatToSeconds(project, beat) - fromSec), downbeat)
       }
     }
   }
 
   private scheduleAhead = (): void => {
     if (!this.playing || !this.project) return
-    const project = this.project, context = this.getContext(), beatSeconds = 60 / project.bpm
-    const projectEndBeat = project.bars * meter(project.signature).barLength, horizon = context.currentTime + 1
+    const project = this.project, context = this.getContext()
+    const projectEndBeat = projectTotalBeats(project), horizon = context.currentTime + 1
     let guard = 0
     while (this.nextScheduleTime < horizon - .001 && guard++ < 8) {
       if (this.nextScheduleBeat >= projectEndBeat - 1e-7) {
@@ -777,11 +997,13 @@ export class AudioEngine {
         this.nextScheduleBeat = 0
         this.includeInitialOverlaps = false
       }
-      const availableBeats = (horizon - this.nextScheduleTime) / beatSeconds
-      if (availableBeats <= 1e-5) break
-      const windowEndBeat = Math.min(projectEndBeat, this.nextScheduleBeat + availableBeats)
+      const nextSec = beatToSeconds(project, this.nextScheduleBeat)
+      const availableSec = horizon - this.nextScheduleTime
+      if (availableSec <= 1e-4) break
+      const windowEndBeat = Math.min(projectEndBeat, secondsToBeat(project, nextSec + availableSec))
+      if (windowEndBeat <= this.nextScheduleBeat + 1e-6) break
       this.scheduleWindow(project, this.nextScheduleBeat, windowEndBeat, this.nextScheduleTime, this.includeInitialOverlaps)
-      this.nextScheduleTime += (windowEndBeat - this.nextScheduleBeat) * beatSeconds
+      this.nextScheduleTime += beatToSeconds(project, windowEndBeat) - nextSec
       this.nextScheduleBeat = windowEndBeat
       this.includeInitialOverlaps = false
     }
@@ -820,12 +1042,15 @@ export class AudioEngine {
     if (!this.playing || !this.project) return
     const project = this.project
     const elapsed = Math.max(0, this.getContext().currentTime - this.contextStart)
-    const rawBeat = this.playStartBeat + elapsed * project.bpm / 60
-    const endBeat = project.bars * meter(project.signature).barLength
-    if (!project.loop && rawBeat >= endBeat) {
+    const endBeat = projectTotalBeats(project)
+    const endSeconds = Math.max(1e-6, beatToSeconds(project, endBeat))
+    const startSeconds = beatToSeconds(project, this.playStartBeat)
+    const totalElapsedSec = startSeconds + elapsed
+    if (!project.loop && totalElapsedSec >= endSeconds) {
       this.stop(false); this.onPosition?.(0); this.onEnded?.(); return
     }
-    this.onPosition?.(project.loop ? rawBeat % endBeat : rawBeat)
+    const loopSec = project.loop ? totalElapsedSec % endSeconds : Math.min(endSeconds, totalElapsedSec)
+    this.onPosition?.(secondsToBeat(project, loopSec))
     this.frame = requestAnimationFrame(this.updatePosition)
   }
 

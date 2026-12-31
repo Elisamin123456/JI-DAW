@@ -124,6 +124,113 @@ export function intervalConnectionAnchors(childBaseX: number, childLength: numbe
   return { childX: at(style.childAnchor), parentX: at(style.parentAnchor) }
 }
 
+export interface VerticalConnectionLayoutItem {
+  limit: number
+  baseX: number
+  noteLeft: number
+  noteRight: number
+  topY: number
+  bottomY: number
+  lineWidth: number
+  markerY?: number
+  markerOuterRadius?: number
+}
+
+const VERTICAL_OVERLAP_GAP = 2
+
+function verticalClearanceX(a: VerticalConnectionLayoutItem, b: VerticalConnectionLayoutItem): number {
+  let required = 0
+  if (a.topY < b.bottomY - 1.5 && b.topY < a.bottomY - 1.5) {
+    required = Math.max(required, (a.lineWidth + b.lineWidth) / 2 + VERTICAL_OVERLAP_GAP)
+  }
+  const ar = a.markerOuterRadius ?? 0
+  const br = b.markerOuterRadius ?? 0
+  if (ar > 0 && br > 0 && a.markerY !== undefined && b.markerY !== undefined) {
+    const dy = Math.abs(a.markerY - b.markerY)
+    const sum = ar + br + VERTICAL_OVERLAP_GAP
+    if (dy < sum) required = Math.max(required, Math.sqrt(sum * sum - dy * dy) + 0.5)
+  }
+  if (ar > 0 && a.markerY !== undefined && a.markerY + ar + VERTICAL_OVERLAP_GAP > b.topY && a.markerY - ar - VERTICAL_OVERLAP_GAP < b.bottomY) {
+    required = Math.max(required, ar + b.lineWidth / 2 + VERTICAL_OVERLAP_GAP)
+  }
+  if (br > 0 && b.markerY !== undefined && b.markerY + br + VERTICAL_OVERLAP_GAP > a.topY && b.markerY - br - VERTICAL_OVERLAP_GAP < a.bottomY) {
+    required = Math.max(required, br + a.lineWidth / 2 + VERTICAL_OVERLAP_GAP)
+  }
+  return required
+}
+
+/**
+ * 竖直同素数限连接线防重叠布局：自下而上保留下方线段原位，上方重叠线段（含中点空心圆）向音符中心偏移错开。
+ */
+export function resolveVerticalConnectionOffsets(items: readonly VerticalConnectionLayoutItem[]): number[] {
+  const result = items.map(item => item.baseX)
+  const byLimit = new Map<number, number[]>()
+  items.forEach((item, index) => {
+    const group = byLimit.get(item.limit)
+    if (group) group.push(index)
+    else byLimit.set(item.limit, [index])
+  })
+  for (const indices of byLimit.values()) {
+    if (indices.length < 2) continue
+    // SVG Y 越大越靠下；自下而上（bottomY 从大到小，同底时 topY 从大到小即先放较矮者）。
+    indices.sort((i, j) => (items[j].bottomY - items[i].bottomY) || (items[j].topY - items[i].topY) || (i - j))
+    const placed: Array<{ index: number; x: number }> = []
+    for (const index of indices) {
+      const item = items[index]
+      const noteWidth = Math.max(0, item.noteRight - item.noteLeft)
+      const inset = Math.min(item.lineWidth / 2, noteWidth / 2)
+      const minX = item.noteLeft + inset
+      const maxX = item.noteRight - inset
+      const centerX = (item.noteLeft + item.noteRight) / 2
+      const centered = Math.abs(item.baseX - centerX) <= 0.5
+      const primaryDir = item.baseX > centerX ? -1 : 1
+      const collidesAt = (candidateX: number): { blockerX: number; clearance: number } | null => {
+        for (const other of placed) {
+          const clearance = verticalClearanceX(item, items[other.index])
+          if (clearance > 0 && Math.abs(candidateX - other.x) < clearance - 0.1) {
+            return { blockerX: other.x, clearance }
+          }
+        }
+        return null
+      }
+      const searchInDir = (dir: number): number | null => {
+        let candidate = item.baseX
+        for (let step = 0; step < 16; step++) {
+          const hit = collidesAt(candidate)
+          if (!hit) return candidate
+          const next = dir < 0 ? hit.blockerX - hit.clearance : hit.blockerX + hit.clearance
+          if (dir < 0 ? next >= candidate - 0.1 : next <= candidate + 0.1) candidate += dir * hit.clearance
+          else candidate = next
+          if (candidate < minX - 0.5 || candidate > maxX + 0.5) return null
+        }
+        return null
+      }
+      let chosen = item.baseX
+      if (collidesAt(chosen)) {
+        const first = searchInDir(primaryDir)
+        if (first !== null) {
+          chosen = first
+        } else if (centered) {
+          const alt = searchInDir(-primaryDir)
+          chosen = alt !== null ? alt : clampX(centerX, minX, maxX)
+        } else {
+          // 音符极窄时尽量朝中心错开，避免越出音符范围。
+          const hit = collidesAt(chosen)!
+          const nudged = primaryDir < 0 ? hit.blockerX - hit.clearance : hit.blockerX + hit.clearance
+          chosen = clampX(nudged, minX, maxX)
+        }
+      }
+      result[index] = chosen
+      placed.push({ index, x: chosen })
+    }
+  }
+  return result
+}
+
+function clampX(value: number, min: number, max: number): number {
+  return min <= max ? Math.max(min, Math.min(max, value)) : (min + max) / 2
+}
+
 export function centsOf(ratio: RatioSpec): number {
   return 1200 * Math.log2(ratioValue(ratio))
 }

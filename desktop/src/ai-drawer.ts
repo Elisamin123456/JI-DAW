@@ -212,6 +212,7 @@ export class AiDrawerController {
   toggle(force?: boolean): void {
     const next = force ?? !this.open
     this.drawer.classList.toggle('open', next)
+    document.body.classList.toggle('ai-drawer-open', next)
     document.querySelectorAll<HTMLElement>('[data-ai-toggle]').forEach(btn => {
       btn.classList.toggle('active', next)
       btn.setAttribute('aria-expanded', String(next))

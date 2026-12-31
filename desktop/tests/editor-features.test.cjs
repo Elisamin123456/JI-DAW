@@ -10,8 +10,9 @@ const { tuningPitches, tuningFrequencyName, tuningNoteName, generateTwelveToneRa
 const { drumVoice } = require('../src/drums.ts')
 const { exportMidi } = require('../src/midi-export.ts')
 const { sf2PercussionMaps } = require('../src/sf2-percussion.ts')
-const { primeLimit } = require('../src/ratio.ts')
-const { swungBeat, swungNoteRange } = require('../src/timing.ts')
+const { primeLimit, resolveVerticalConnectionOffsets } = require('../src/ratio.ts')
+const { barInfoAtBeat, beatToSeconds, bpmAtBeat, projectBarLines, projectMeterPulses, projectTotalBeats, secondsToBeat, swungBeat, swungNoteRange } = require('../src/timing.ts')
+const { applyControlBrush, applyControlRamp, controlLaneSpec } = require('../src/control-lanes.ts')
 const { sanitizeProject } = require('../src/project-codec.ts')
 const { defaultSf2Instrument, bundledSoundfontId } = require('../src/soundfonts.ts')
 const tuning = { pitchTonic: 0, pitchMode: 'chromatic', pitchRatios: generateTwelveToneRatios('chromatic'), tuningSystem: 'ratio', tuningEdo: 31, tuningIntervals: [{ numerator: 11, denominator: 9 }, { numerator: 5, denominator: 4, name: '自定三度' }] }
@@ -451,14 +452,14 @@ test('swing warps eighth and sixteenth subdivisions monotonically without legato
   assert.equal(saved.swingDivision, 'sixteenth')
 })
 
-test('chord harmonic graph macro chains each voice to the note below it from the lowest root', () => {
+test('chord harmonic graph macro builds optimal minimum-complexity spanning trees from the lowest root', () => {
   const c4 = 261.625565
   const tet = semitones => c4 * (2 ** (semitones / 12))
   const makeNote = (id, beat, frequency, extra = {}) => ({
     id, trackId: 't1', beat, duration: 1, frequency, velocity: 0.8, ...extra
   })
 
-  // 12-TET C major triad -> C root, E = C * 5/4, G = E * 6/5 (= C * 3/2)
+  // 12-TET C major triad -> C root, G = C * 3/2 (no circle), E = C * 5/4 (no circle)
   const cmajTrack = {
     id: 't1', type: 'instrument',
     notes: [makeNote('g', 0, tet(7)), makeNote('c', 0, tet(0)), makeNote('e', 0, tet(4))]
@@ -468,30 +469,50 @@ test('chord harmonic graph macro chains each voice to the note below it from the
   const byId = Object.fromEntries(cmajTrack.notes.map(note => [note.id, note]))
   assert.equal(byId.c.parentId, undefined)
   assert.equal(byId.c.ratio, undefined)
+  assert.equal(byId.g.parentId, 'c')
+  assert.deepEqual(byId.g.ratio, { numerator: 3, denominator: 2, direction: 'up' })
   assert.equal(byId.e.parentId, 'c')
   assert.deepEqual(byId.e.ratio, { numerator: 5, denominator: 4, direction: 'up' })
-  assert.equal(byId.g.parentId, 'e')
-  assert.deepEqual(byId.g.ratio, { numerator: 6, denominator: 5, direction: 'up' })
   assert.ok(Math.abs(byId.e.frequency - c4 * 5 / 4) < 1e-6)
   assert.ok(Math.abs(byId.g.frequency - c4 * 3 / 2) < 1e-6)
 
-  // 12-TET C minor 7th -> C -> 6/5 -> Eb -> 5/4 -> G -> 6/5 -> Bb
+  // 12-TET C minor 7th -> zero-circle 10:12:15:18 (C -> 3/2 -> G -> ↓5/4 -> Eb -> 3/2 -> Bb)
   const cmin7Track = {
     id: 't1', type: 'instrument',
     notes: [makeNote('c', 0, tet(0)), makeNote('eb', 0, tet(3)), makeNote('g', 0, tet(7)), makeNote('bb', 0, tet(10))]
   }
   buildChordHarmonicGraph(cmin7Track, new Set(['c', 'eb', 'g', 'bb']))
   const m7 = Object.fromEntries(cmin7Track.notes.map(note => [note.id, note]))
-  assert.deepEqual(m7.eb.ratio, { numerator: 6, denominator: 5, direction: 'up' })
-  assert.deepEqual(m7.g.ratio, { numerator: 5, denominator: 4, direction: 'up' })
-  assert.deepEqual(m7.bb.ratio, { numerator: 6, denominator: 5, direction: 'up' })
-  assert.equal(m7.bb.parentId, 'g')
+  assert.deepEqual(m7.g.ratio, { numerator: 3, denominator: 2, direction: 'up' })
+  assert.equal(m7.eb.parentId, 'g')
+  assert.deepEqual(m7.eb.ratio, { numerator: 5, denominator: 4, direction: 'down' })
+  assert.equal(m7.bb.parentId, 'eb')
+  assert.deepEqual(m7.bb.ratio, { numerator: 3, denominator: 2, direction: 'up' })
+  assert.ok(Math.abs(m7.eb.frequency - c4 * 6 / 5) < 1e-6)
+  assert.ok(Math.abs(m7.bb.frequency - c4 * 9 / 5) < 1e-6)
 
-  // Open voicing C3 - G3 - E4 -> C3 -> 3/2 -> G3 -> 5/3 -> E4
-  assert.deepEqual(inferAdjacentIntervalRatio(tet(-12), tet(-5)), { numerator: 3, denominator: 2, direction: 'up' })
-  assert.deepEqual(inferAdjacentIntervalRatio(tet(-5), tet(4)), { numerator: 5, denominator: 3, direction: 'up' })
+  // Dense harmonic / altered chord (16:19:22:24:26:28:32:34): connects cleanly to root with zero markers instead of ugly adjacent compound ratios
+  const altHarmonics = [16, 19, 22, 24, 26, 28, 32, 34]
+  const altTrack = {
+    id: 't1', type: 'instrument',
+    notes: altHarmonics.map(h => makeNote(`h${h}`, 0, c4 * h / 16))
+  }
+  const altRes = buildChordHarmonicGraph(altTrack, new Set(altTrack.notes.map(n => n.id)))
+  assert.deepEqual(altRes, { chordCount: 1, linkedCount: 7, rootIds: ['h16'] })
+  const alt = Object.fromEntries(altTrack.notes.map(note => [note.id, note]))
+  for (const h of altHarmonics.slice(1)) {
+    assert.equal(alt[`h${h}`].parentId, 'h16', `h${h} should link directly to root h16`)
+    assert.equal(intervalQualityMarker(alt[`h${h}`].ratio), null, `h${h} edge should have no hollow-circle marker`)
+  }
+  assert.deepEqual(alt.h32.ratio, { numerator: 2, denominator: 1, direction: 'up' })
+  assert.deepEqual(alt.h24.ratio, { numerator: 3, denominator: 2, direction: 'up' })
+  assert.deepEqual(alt.h28.ratio, { numerator: 7, denominator: 4, direction: 'up' })
+  assert.deepEqual(alt.h22.ratio, { numerator: 11, denominator: 8, direction: 'up' })
+  assert.deepEqual(alt.h26.ratio, { numerator: 13, denominator: 8, direction: 'up' })
+  assert.deepEqual(alt.h34.ratio, { numerator: 17, denominator: 8, direction: 'up' })
+  assert.deepEqual(alt.h19.ratio, { numerator: 19, denominator: 16, direction: 'up' })
 
-  // Exact JI chords preserve 7-limit / 11-limit / Pythagorean ratios without collapsing to 5-limit
+  // Exact JI ratios preserve 7-limit / 11-limit / Pythagorean ratios
   assert.deepEqual(inferAdjacentIntervalRatio(c4, c4 * 7 / 6), { numerator: 7, denominator: 6, direction: 'up' })
   assert.deepEqual(inferAdjacentIntervalRatio(c4 * 7 / 6, c4 * 3 / 2), { numerator: 9, denominator: 7, direction: 'up' })
   assert.deepEqual(inferAdjacentIntervalRatio(c4 * 9 / 8, c4 * 4 / 3), { numerator: 32, denominator: 27, direction: 'up' })
@@ -515,15 +536,14 @@ test('chord harmonic graph macro chains each voice to the note below it from the
   const multi = Object.fromEntries(multiTrack.notes.map(note => [note.id, note]))
   assert.equal(multi.c1.parentId, undefined)
   assert.equal(multi.e1.parentId, 'c1')
-  assert.equal(multi.g1.parentId, 'e1')
+  assert.equal(multi.g1.parentId, 'c1')
   assert.ok(Math.abs(multi.ext.frequency - c4 * 15 / 8) < 1e-6)
   assert.equal(multi.f2.parentId, undefined)
   assert.equal(multi.a2.parentId, 'f2')
-  assert.deepEqual(multi.a2.ratio, { numerator: 5, denominator: 4, direction: 'up' })
-  assert.equal(multi.c3.parentId, 'a2')
-  assert.deepEqual(multi.c3.ratio, { numerator: 6, denominator: 5, direction: 'up' })
+  assert.equal(multi.c3.parentId, 'f2')
+  assert.deepEqual(multi.c3.ratio, { numerator: 3, denominator: 2, direction: 'up' })
 
-  // Arpeggiated / non-overlapping chord falls back to chaining all selected notes
+  // Arpeggiated / non-overlapping chord falls back to building a tree over all selected notes
   const arpTrack = {
     id: 't1', type: 'instrument',
     notes: [makeNote('a', 0, tet(0)), makeNote('b', 1, tet(4)), makeNote('c', 2, tet(7))]
@@ -531,5 +551,144 @@ test('chord harmonic graph macro chains each voice to the note below it from the
   const arpRes = buildChordHarmonicGraph(arpTrack, new Set(['a', 'b', 'c']))
   assert.deepEqual(arpRes, { chordCount: 1, linkedCount: 2, rootIds: ['a'] })
   assert.equal(arpTrack.notes[1].parentId, 'a')
-  assert.equal(arpTrack.notes[2].parentId, 'b')
+  assert.equal(arpTrack.notes[2].parentId, 'a')
+})
+
+test('same-prime vertical connections stagger upper overlapping lines and hollow circles toward center', () => {
+  // Right-anchored (5-limit) bottom-to-middle and bottom-to-top lines: lower stays at right edge, upper shifts left toward center
+  const rightStagger = resolveVerticalConnectionOffsets([
+    { limit: 5, baseX: 95.5, noteLeft: 0, noteRight: 100, topY: 100, bottomY: 300, lineWidth: 9 },
+    { limit: 5, baseX: 95.5, noteLeft: 0, noteRight: 100, topY: 200, bottomY: 300, lineWidth: 9 }
+  ])
+  assert.equal(rightStagger[1], 95.5, 'lower segment stays at right anchor')
+  assert.ok(rightStagger[0] <= 95.5 - 11, `upper segment shifts left toward center, got ${rightStagger[0]}`)
+
+  // Left-anchored (3-limit): lower stays at left edge, upper shifts right toward center
+  const leftStagger = resolveVerticalConnectionOffsets([
+    { limit: 3, baseX: 4.5, noteLeft: 0, noteRight: 100, topY: 100, bottomY: 300, lineWidth: 9 },
+    { limit: 3, baseX: 4.5, noteLeft: 0, noteRight: 100, topY: 200, bottomY: 300, lineWidth: 9 }
+  ])
+  assert.equal(leftStagger[1], 4.5, 'lower 3-limit stays at left anchor')
+  assert.ok(leftStagger[0] >= 4.5 + 11, `upper 3-limit shifts right toward center, got ${leftStagger[0]}`)
+
+  // Touching vertical segments whose hollow circles would collide also stagger so circles never overlap
+  const circleStagger = resolveVerticalConnectionOffsets([
+    { limit: 5, baseX: 95.5, noteLeft: 0, noteRight: 100, topY: 190, bottomY: 200, lineWidth: 9, markerY: 195, markerOuterRadius: 7 },
+    { limit: 5, baseX: 95.5, noteLeft: 0, noteRight: 100, topY: 200, bottomY: 210, lineWidth: 9, markerY: 205, markerOuterRadius: 7 }
+  ])
+  assert.equal(circleStagger[1], 95.5)
+  assert.ok(Math.hypot(circleStagger[0] - circleStagger[1], 10) >= 15.5, 'hollow circles remain separated')
+
+  // Different prime limits do not push each other
+  const diffPrime = resolveVerticalConnectionOffsets([
+    { limit: 5, baseX: 50, noteLeft: 0, noteRight: 100, topY: 100, bottomY: 300, lineWidth: 9 },
+    { limit: 3, baseX: 50, noteLeft: 0, noteRight: 100, topY: 100, bottomY: 300, lineWidth: 9 }
+  ])
+  assert.deepEqual(diffPrime, [50, 50])
+})
+
+test('Define time signature definitions segment bar lines, pulses, positions and MIDI meta events', () => {
+  const proj = sanitizeProject({
+    version: 2, name: 'meter-test', bpm: 120, signature: '4/4', bars: 4, tracks: [{ id: 't1', name: 'P', color: '#fff', volume: 0.8, pan: 0, muted: false, solo: false, height: 78, instrument: { kind: 'synth', name: 's', programIndex: 0 }, notes: [{ id: 'n1', trackId: 't1', beat: 0, duration: 1, frequency: 440, velocity: 0.8 }], annotations: [], audioClips: [] }],
+    scaleDefinitions: [
+      { id: 'm1', kind: 'meter', bar: 3, beat: 8, signature: '3/4', labelOffsetY: 24, nodes: [] },
+      { id: 's1', kind: 'scale', bar: 1, beat: 1.5, labelOffsetY: -18, presetId: 'aeolian', nodes: [{ id: 'tonic' }] }
+    ]
+  })
+  assert.equal(proj.scaleDefinitions.length, 2)
+  assert.equal(proj.scaleDefinitions[0].beat, 1.5)
+  assert.equal(proj.scaleDefinitions[0].labelOffsetY, -18)
+  assert.equal(proj.scaleDefinitions[1].kind, 'meter')
+  assert.equal(proj.scaleDefinitions[1].signature, '3/4')
+  assert.equal(proj.scaleDefinitions[1].labelOffsetY, 24)
+
+  const bars = projectBarLines(proj)
+  assert.deepEqual(bars.map(b => [b.bar, b.startBeat, b.endBeat, b.signature]), [
+    [1, 0, 4, '4/4'],
+    [2, 4, 8, '4/4'],
+    [3, 8, 11, '3/4'],
+    [4, 11, 14, '3/4']
+  ])
+  assert.equal(projectTotalBeats(proj), 14)
+  assert.equal(barInfoAtBeat(proj, 11.5).bar, 4)
+  assert.equal(barInfoAtBeat(proj, 11.5).signature, '3/4')
+
+  const downbeats = [...projectMeterPulses(proj, 0, 14)].filter(p => p.downbeat).map(p => p.beat)
+  assert.deepEqual(downbeats, [0, 4, 8, 11])
+
+  // MIDI export emits both 4/4 (0xff 0x58 0x04 0x04) and 3/4 (0xff 0x58 0x04 0x03) time signature meta events
+  const midi = exportMidi(proj)
+  let foundFourFour = false, foundThreeFour = false
+  for (let i = 0; i + 4 < midi.length; i++) {
+    if (midi[i] === 0xff && midi[i + 1] === 0x58 && midi[i + 2] === 4) {
+      if (midi[i + 3] === 4 && midi[i + 4] === 2) foundFourFour = true
+      if (midi[i + 3] === 3 && midi[i + 4] === 2) foundThreeFour = true
+    }
+  }
+  assert.ok(foundFourFour && foundThreeFour, 'MIDI export should include both 4/4 and 3/4 time signatures')
+})
+
+test('Define BPM step tempo definitions integrate beat<->seconds accurately and emit MIDI 0xFF 0x51 meta events', () => {
+  const proj = sanitizeProject({
+    version: 2, name: 'tempo-test', bpm: 120, signature: '4/4', bars: 4,
+    tracks: [{
+      id: 't1', name: 'Lead', color: '#12ab34', volume: 0.8, pan: 0, muted: false, solo: false, height: 78,
+      instrument: { kind: 'synth', synthId: 'xen-aulos', name: 'Aulos', programIndex: 0 },
+      notes: [
+        { id: 'n1', trackId: 't1', beat: 0, duration: 2, frequency: 220, velocity: 0.8 },
+        { id: 'n2', trackId: 't1', beat: 4, duration: 2, frequency: 330, velocity: 0.7 }
+      ],
+      annotations: [], audioClips: []
+    }],
+    scaleDefinitions: [
+      { id: 'tmp1', kind: 'tempo', bar: 2, beat: 4, bpm: 60, nodes: [] },
+      { id: 'tmp2', kind: 'tempo', bar: 3, beat: 8, bpm: 240, nodes: [] }
+    ]
+  })
+  assert.equal(proj.tracks[0].color, '#12ab34')
+  assert.equal(bpmAtBeat(proj, 0), 120)
+  assert.equal(bpmAtBeat(proj, 3.99), 120)
+  assert.equal(bpmAtBeat(proj, 4), 60)
+  assert.equal(bpmAtBeat(proj, 8), 240)
+  // Beats 0..4 at 120 BPM = 2.0s; beats 4..8 at 60 BPM = 4.0s (total 6.0s); beats 8..12 at 240 BPM = 1.0s (total 7.0s)
+  assert.ok(Math.abs(beatToSeconds(proj, 0) - 0) < 1e-9)
+  assert.ok(Math.abs(beatToSeconds(proj, 4) - 2) < 1e-9)
+  assert.ok(Math.abs(beatToSeconds(proj, 8) - 6) < 1e-9)
+  assert.ok(Math.abs(beatToSeconds(proj, 12) - 7) < 1e-9)
+  for (const beat of [0, 1.5, 4, 5.25, 8, 10.75, 12]) {
+    assert.ok(Math.abs(secondsToBeat(proj, beatToSeconds(proj, beat)) - beat) < 1e-6, `round-trip beat ${beat}`)
+  }
+
+  const midi = exportMidi(proj)
+  const tempos = []
+  for (let i = 0; i + 5 < midi.length; i++) {
+    if (midi[i] === 0xff && midi[i + 1] === 0x51 && midi[i + 2] === 3) {
+      const uspb = (midi[i + 3] << 16) | (midi[i + 4] << 8) | midi[i + 5]
+      tempos.push(Math.round(60_000_000 / uspb))
+    }
+  }
+  assert.deepEqual(tempos, [120, 60, 240])
+})
+
+test('control lanes brush and linear ramp respect selection filter and clamp values', () => {
+  const lane = controlLaneSpec('velocity')
+  const notes = [
+    { id: 'a', beat: 0, velocity: 0.5 },
+    { id: 'b', beat: 1, velocity: 0.5 },
+    { id: 'c', beat: 2, velocity: 0.5 },
+    { id: 'g', beat: 1, velocity: 0.5, ghost: true }
+  ]
+  const touched = applyControlBrush(notes, lane, 0, 1.1, 0.9, 0.1)
+  assert.equal(touched, 2)
+  assert.equal(notes[0].velocity, 0.9)
+  assert.equal(notes[1].velocity, 0.9)
+  assert.equal(notes[2].velocity, 0.5)
+  assert.equal(notes[3].velocity, 0.5, 'ghost notes must be ignored')
+
+  // Selection-scoped linear crescendo ramp
+  const baseline = new Map(notes.map(n => [n.id, n.velocity]))
+  applyControlRamp(notes, lane, 0, 0.2, 2, 1.0, 0.1, new Set(['a', 'c']), baseline)
+  assert.ok(Math.abs(notes[0].velocity - 0.2) < 1e-6)
+  assert.equal(notes[1].velocity, 0.9, 'unselected note stays unchanged')
+  assert.ok(Math.abs(notes[2].velocity - 1.0) < 1e-6)
 })

@@ -1,6 +1,6 @@
 import type { InstrumentState, JiNote, JiProject, Track } from './types'
 import { drumVoiceForNote } from './drums'
-import { meter, swungNoteRange } from './timing'
+import { meter, meterChangesForProject, swungNoteRange, tempoChangesForProject } from './timing'
 
 import { createMtsSingleNoteTuning } from './midi'
 
@@ -147,18 +147,35 @@ export function exportMidi(project: JiProject, { tuningMode = 'pitch-bend' }: Mi
   if (!sources.length) throw new Error('没有可导出的轨道')
   if (sources.length >= 65535) throw new Error('轨道数超出 MIDI Format 1 文件上限')
 
-  const microseconds = Math.round(60_000_000 / project.bpm)
-  const { numerator, denominator } = meter(project.signature)
-  // SMF stores the denominator as a power-of-two exponent. Event times stay in quarter notes.
-  const lowerPower = Math.floor(Math.log2(denominator))
-  const lowerDenominator = 2 ** lowerPower
-  const denominatorPower = denominator - lowerDenominator < 2 * lowerDenominator - denominator ? lowerPower : lowerPower + 1
-  const clocksPerClick = Math.max(1, Math.round(96 / 2 ** denominatorPower))
-  const conductor = trackChunk([
-    trackName(project.name),
-    { tick: 0, order: 0, bytes: [0xff, 0x51, 3, (microseconds >>> 16) & 255, (microseconds >>> 8) & 255, microseconds & 255] },
-    { tick: 0, order: 0, bytes: [0xff, 0x58, 4, numerator, denominatorPower, clocksPerClick, 8] }
-  ])
+  const tempoMetaEvent = (tick: number, bpm: number): MidiEvent => {
+    const microseconds = Math.round(60_000_000 / Math.max(20, Math.min(400, bpm)))
+    return { tick, order: 0, bytes: [0xff, 0x51, 3, (microseconds >>> 16) & 255, (microseconds >>> 8) & 255, microseconds & 255] }
+  }
+  const meterMetaEvent = (tick: number, sig: string): MidiEvent => {
+    const { numerator, denominator } = meter(sig)
+    // SMF stores the denominator as a power-of-two exponent. Event times stay in quarter notes.
+    const lowerPower = Math.floor(Math.log2(denominator))
+    const lowerDenominator = 2 ** lowerPower
+    const denominatorPower = denominator - lowerDenominator < 2 * lowerDenominator - denominator ? lowerPower : lowerPower + 1
+    const clocksPerClick = Math.max(1, Math.round(96 / 2 ** denominatorPower))
+    return { tick, order: 0, bytes: [0xff, 0x58, 4, numerator, denominatorPower, clocksPerClick, 8] }
+  }
+  const meterChanges = meterChangesForProject(project)
+  const tempoChanges = tempoChangesForProject(project)
+  const conductorEvents: MidiEvent[] = [trackName(project.name)]
+  if (!tempoChanges.length || tempoChanges[0].beat > 1e-6) {
+    conductorEvents.push(tempoMetaEvent(0, project.bpm))
+  }
+  for (const change of tempoChanges) {
+    conductorEvents.push(tempoMetaEvent(Math.max(0, Math.round(change.beat * PPQN)), change.bpm))
+  }
+  if (!meterChanges.length || meterChanges[0].beat > 1e-6) {
+    conductorEvents.push(meterMetaEvent(0, project.signature))
+  }
+  for (const change of meterChanges) {
+    conductorEvents.push(meterMetaEvent(Math.max(0, Math.round(change.beat * PPQN)), change.signature))
+  }
+  const conductor = trackChunk(conductorEvents)
   const count = sources.length + 1
   const header = chunk('MThd', Uint8Array.of(0, 1, count >>> 8, count & 255, PPQN >>> 8, PPQN & 255))
   const available = [...CHANNELS], mts = tuningMode === 'mts'

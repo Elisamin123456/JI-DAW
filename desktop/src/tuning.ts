@@ -190,7 +190,7 @@ function addRatio(exponents: Map<number, number>, numerator: number, denominator
   for (const [prime, power] of primeFactors(denominator)) exponents.set(prime, (exponents.get(prime) ?? 0) - sign * power)
 }
 
-function spellFactors({ octaves, fifths }: PitchVector, exponents: Map<number, number>): ResolvedPitch {
+function spellFactors({ octaves, fifths }: PitchVector, exponents: ReadonlyMap<number, number>): ResolvedPitch {
   let primeLimit = 1
   for (const [prime, power] of exponents) {
     if (!power) continue
@@ -208,6 +208,22 @@ export function rationalSpelling(tonicPitchClass: number, numerator: number, den
   addRatio(exponents, numerator, denominator, direction)
   const { letter, accidental } = parseSpelling(TONIC_NAMES[mod(tonicPitchClass, 12)])!
   return formatSpelling(spellFactors(vectorForPitch(letter, accidental, 0), exponents))
+}
+
+export function spellPrimeExponents(tonicPitchClass: number, exponents: ReadonlyMap<number, number>): { spelling: string; primeLimit: number } {
+  const { letter, accidental } = parseSpelling(TONIC_NAMES[mod(tonicPitchClass, 12)])!
+  const resolved = spellFactors(vectorForPitch(letter, accidental, 0), exponents)
+  return { spelling: formatSpelling(resolved), primeLimit: resolved.primeLimit }
+}
+
+export function spellPrimeExponentsFromPitch(
+  base: { step: string; accidental: number; octave: number },
+  exponents: ReadonlyMap<number, number>
+): { spelling: string; octave: number; primeLimit: number } {
+  const letter = LETTERS.findIndex(step => step === base.step)
+  if (letter < 0) throw new RangeError('基准音名必须为 C 到 B')
+  const pitch = spellFactors(vectorForPitch(letter, base.accidental, base.octave), exponents)
+  return { spelling: formatSpelling(pitch), octave: pitch.octave, primeLimit: pitch.primeLimit }
 }
 
 export type IntervalQuality = 'perfect' | 'major' | 'minor' | 'augmented' | 'diminished'
