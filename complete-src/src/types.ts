@@ -18,17 +18,25 @@ export interface ScaleDegreeNode {
 
 export interface ScaleDefinition {
   id: string
-  /** Extensible definition discriminator; currently 'scale'. */
-  kind: 'scale'
-  /** 1-indexed starting bar (>= 1). */
+  /** Extensible definition discriminator: 'scale' (调式), 'meter' (拍号), or 'tempo' (速度 BPM). */
+  kind: 'scale' | 'meter' | 'tempo'
+  /** 1-indexed starting bar (>= 1); kept for compatibility with bar-based files. */
   bar: number
+  /** Exact starting beat (>= 0, quarter-note units); when set, allows mid-bar placement. */
+  beat?: number
+  /** Vertical display offset (px) for the "Define:" label to prevent occlusion. */
+  labelOffsetY?: number
   /** Optional user-facing name displayed after "Define:". */
   name?: string
+  /** Time signature string (e.g. '3/4', '7/8') when kind === 'meter'. */
+  signature?: string
+  /** Tempo in BPM (20–400) when kind === 'tempo'. */
+  bpm?: number
   /** Optional per-definition tonic frequency override (Hz); omits to inherit project tuning tonic Hz. */
   tonicHz?: number
   /** Optional preset identifier if created from a built-in scale preset. */
   presetId?: string
-  /** Harmonic tree rooted at the tonic node (1/1). */
+  /** Harmonic tree rooted at the tonic node (1/1); used when kind === 'scale'. */
   nodes: ScaleDegreeNode[]
 }
 
@@ -136,6 +144,7 @@ export interface AudioClip {
 export interface TrackEqSettings {
   enabled?: boolean
   lowCut?: number
+  highCut?: number
   low: number
   lowFreq?: number
   mid: number

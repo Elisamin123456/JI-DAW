@@ -22,6 +22,7 @@
         <button id="save-export-log" class="text-button">导出日志</button>
         <button id="import-track-code" class="text-button">导入码</button>
         <button id="save-project" class="primary-button">保存</button>
+        <button id="open-tools" class="text-button" data-tools-toggle aria-expanded="false" title="小工具：音网与频谱分析（T）">工具</button>
         <button id="open-mixer" class="text-button">混音台</button>
         <button id="open-ai-drawer" class="text-button ai-toggle-btn" data-ai-toggle aria-expanded="false" title="打开右侧 AI 作曲副驾驶">✦ AI</button>
       </nav>
@@ -37,6 +38,23 @@
           <div id="overview-ruler" class="overview-ruler"></div>
           <div id="overview-lanes"></div>
           <div id="overview-playhead" class="overview-playhead"><i></i></div>
+        </div>
+      </section>
+      <section id="mixer-panel" class="mixer-panel hidden" aria-label="混音台">
+        <header id="mixer-topbar" class="mixer-topbar">
+          <div id="mixer-active-meta" class="mixer-active-meta"></div>
+          <div class="mixer-topbar-actions">
+            <select id="mixer-preset-select" class="mixer-preset-select" aria-label="效果器预制"></select>
+            <button type="button" id="mixer-reset-track" class="mixer-top-btn" title="复位当前轨道效果器">复位</button>
+            <button type="button" id="close-mixer-panel" class="mixer-close-btn" title="关闭混音台">×</button>
+          </div>
+        </header>
+        <div class="mixer-layout">
+          <div class="mixer-bank">
+            <div id="mixer-channels" class="mixer-channels"></div>
+            <div id="mixer-master" class="mixer-master"></div>
+          </div>
+          <aside id="mixer-fx-rack" class="mixer-fx-rack" aria-label="轨道效果器机架"></aside>
         </div>
       </section>
     </main>
@@ -63,6 +81,15 @@
     <div id="piano-canvas" class="piano-canvas">
       <svg id="piano-svg" class="piano-svg" xmlns="http://www.w3.org/2000/svg" aria-label="纯律钢琴窗"></svg>
     </div>
+    <section id="piano-cc-lane" class="piano-cc-lane hidden" aria-label="音符调制编辑区">
+      <div id="piano-cc-resize" class="piano-cc-resize" title="上下拖动调整高度"><span></span></div>
+      <div class="piano-cc-head">
+        <select id="piano-cc-kind" aria-label="调制通道"></select>
+        <output id="piano-cc-readout"></output>
+        <button type="button" id="piano-cc-close" class="piano-cc-close" title="收起调制区">×</button>
+      </div>
+      <svg id="piano-cc-svg" class="piano-cc-svg" xmlns="http://www.w3.org/2000/svg" aria-label="力度编辑画布"></svg>
+    </section>
     <div id="piano-ruler" class="piano-ruler"><div id="piano-ruler-content"></div><i id="piano-ruler-playhead"></i></div>
 
     <header class="piano-context glass">
@@ -72,9 +99,36 @@
       <span id="piano-mode-label" class="piano-mode-label hidden">只读</span>
       <div id="scale-edit-bar" class="scale-edit-bar hidden">
         <span class="define-wordmark">Define:</span>
-        <input id="scale-edit-name" type="text" maxlength="80" placeholder="调式名称" aria-label="调式名称" />
+        <div id="define-editor-kind" class="define-kind-switch" role="group" aria-label="定义类型">
+          <button type="button" data-define-editor-kind="scale" class="active">调式</button>
+          <button type="button" data-define-editor-kind="meter">拍号</button>
+          <button type="button" data-define-editor-kind="tempo">速度</button>
+        </div>
+        <div id="define-scale-fields" class="define-mode-fields">
+          <input id="scale-edit-name" type="text" maxlength="80" placeholder="调式名称" aria-label="调式名称" />
+          <select id="scale-edit-preset" aria-label="调式预设"></select>
+        </div>
+        <div id="define-meter-fields" class="define-mode-fields hidden">
+          <input id="define-edit-sig" type="text" value="3/4" spellcheck="false" aria-label="拍号" />
+          <div class="define-quick-chips">
+            <button type="button" data-meter-preset="4/4">4/4</button>
+            <button type="button" data-meter-preset="3/4">3/4</button>
+            <button type="button" data-meter-preset="6/8">6/8</button>
+            <button type="button" data-meter-preset="5/4">5/4</button>
+            <button type="button" data-meter-preset="7/8">7/8</button>
+          </div>
+        </div>
+        <div id="define-tempo-fields" class="define-mode-fields hidden">
+          <label class="scale-edit-field"><span>BPM</span><input id="define-edit-bpm" type="number" min="20" max="400" step="0.5" value="120" aria-label="速度 BPM" /></label>
+          <div class="define-quick-chips">
+            <button type="button" data-bpm-preset="90">90</button>
+            <button type="button" data-bpm-preset="120">120</button>
+            <button type="button" data-bpm-preset="140">140</button>
+            <button type="button" data-bpm-preset="160">160</button>
+          </div>
+        </div>
         <label class="scale-edit-field"><span>小节</span><input id="scale-edit-bar-num" type="number" min="1" step="1" value="1" aria-label="起始小节" /></label>
-        <select id="scale-edit-preset" aria-label="调式预设"></select>
+        <label class="scale-edit-field"><span>拍</span><input id="scale-edit-beat-num" type="number" min="1" step="0.25" value="1" aria-label="小节内拍位" /></label>
         <button type="button" id="scale-edit-delete" class="danger-button scale-edit-del">删除</button>
       </div>
     </header>
@@ -84,7 +138,7 @@
         <button id="tool-pen" class="tool-button active" title="笔工具：添加和编辑音符（P）">✎</button>
         <button id="tool-define" class="tool-button tool-define-btn" title="定义工具：按小节定义调式（D）">D</button>
         <button id="tool-select" class="tool-button" title="框选工具（V，按住 Ctrl 临时切换）">□</button>
-        <button id="tool-text" class="tool-button" title="注释工具（T）">T</button>
+        <button id="tool-text" class="tool-button" title="注释工具（N）">T</button>
       </div>
       <label class="icon-check" title="连动后续音符"><input id="shift-mode" type="checkbox" /><span>⛓</span></label>
       <button id="piano-undo" class="toolbar-button" title="撤销">↶</button>
@@ -100,8 +154,10 @@
       <span class="toolbar-spacer"></span>
       <label class="piano-snap" title="时间吸附"><span>吸附</span><select id="snap-select" aria-label="时间吸附（以四分音符为 1 拍）"><option value="0.03125">1/32 拍</option><option value="0.0625">1/16 拍</option><option value="0.125">1/8 拍</option><option value="0.25">1/4 拍</option><option value="0.5">1/2 拍</option><option value="1">1 拍</option><option value="2">2 拍</option><option value="0.08333333333333333">1/12 拍（三十二分三连音）</option><option value="0.16666666666666666">1/6 拍（十六分三连音）</option><option value="0.3333333333333333">1/3 拍（八分三连音）</option><option value="0.6666666666666666">2/3 拍（四分三连音）</option><option value="0">关闭</option></select></label>
       <button id="piano-metronome" class="toolbar-button" title="节拍器" aria-pressed="false">节拍器</button>
+      <button id="piano-cc-toggle" class="toolbar-button" title="力度调制区" aria-pressed="false">力度</button>
       <button id="piano-note-names" class="toolbar-button" title="音名显示：关闭（点击开启，按住 Ctrl 临时显示）" aria-pressed="false">音名</button>
       <button id="piano-settings" class="toolbar-button" title="钢琴窗设置">⚙</button>
+      <button id="piano-tools" class="toolbar-button" data-tools-toggle aria-expanded="false" title="小工具：音网与频谱分析（T）">⊞</button>
       <button id="piano-mixer" class="toolbar-button" title="混音台">≋</button>
       <button id="piano-ai" class="toolbar-button ai-toggle-btn" data-ai-toggle aria-expanded="false" title="打开右侧 AI 作曲副驾驶">✦ AI</button>
     </footer>
@@ -244,13 +300,75 @@
   </dialog>
   <div id="toast" class="toast"></div>
   <input id="fallback-file" class="hidden" type="file" />
-  <dialog id="mixer-dialog" class="mixer-dialog glass" aria-labelledby="mixer-title">
-    <header><div><strong id="mixer-title">混音台</strong></div><button id="close-mixer" class="text-button">关闭 ×</button></header>
-    <div class="mixer-layout">
-      <div id="mixer-channels" class="mixer-channels"></div>
-      <aside id="mixer-fx-rack" class="mixer-fx-rack" aria-label="轨道效果器机架"></aside>
+
+  <section id="tools-window" class="tools-window glass hidden" aria-label="小工具面板">
+    <header class="tools-head">
+      <div class="tools-tabs" role="tablist" aria-label="小工具切换">
+        <button type="button" data-tool-tab="tonnetz" class="active" role="tab">音网</button>
+        <button type="button" data-tool-tab="spectrum" role="tab">频谱分析</button>
+      </div>
+      <span class="tools-shortcut-hint">T</span>
+      <button type="button" id="tools-close" class="tools-close-btn" title="关闭小工具（T / Esc）">×</button>
+    </header>
+    <div class="tools-body">
+      <div id="tool-view-tonnetz" class="tool-pane">
+        <div class="tools-bar">
+          <span id="tonnetz-anchor-badge" class="tonnetz-anchor-badge" title="当前 1/1 原点（选中钢琴窗单音打开即自动锁定）">1/1: C4</span>
+          <select id="tonnetz-preset" class="tools-select" aria-label="音网生程预设"></select>
+          <label class="tools-axis-field" title="向右 ×生程，向左 ÷生程（不进行八度规约）"><span>→ ×</span><input id="tonnetz-gen-x" type="text" value="3/2" spellcheck="false" aria-label="横轴生程" /></label>
+          <label class="tools-axis-field" title="向上 ×生程，向下 ÷生程（不进行八度规约）"><span>↑ ×</span><input id="tonnetz-gen-y" type="text" value="5/4" spellcheck="false" aria-label="纵轴生程" /></label>
+          <button type="button" id="tonnetz-reset" class="tools-chip-btn" title="回到 1/1 中心">复位</button>
+          <button type="button" id="tonnetz-shapes-btn" class="tools-chip-btn" aria-expanded="false" title="显示/隐藏和弦图形，或自定义任意和弦">和弦形 ▾</button>
+          <button type="button" id="tonnetz-mode" class="tools-chip-btn" aria-pressed="false" title="切换和弦名与精确谐波比">和弦名</button>
+          <button type="button" id="tonnetz-trail" class="tools-chip-btn" aria-pressed="false">轨迹</button>
+          <button type="button" id="tonnetz-clear" class="tools-chip-btn" title="清空轨迹" disabled>清空</button>
+          <span class="tools-bar-spacer"></span>
+          <button type="button" id="tonnetz-write-btn" class="primary-button tools-write-btn" disabled title="先在音网中点选一个单音或和弦，再点击写入钢琴窗">写入钢琴窗</button>
+        </div>
+        <div class="tools-canvas-wrap">
+          <canvas id="tonnetz-canvas" class="tools-canvas"></canvas>
+          <div id="tonnetz-shapes-popover" class="tonnetz-shapes-popover glass hidden" aria-label="和弦图形显隐与自定义">
+            <div class="tonnetz-shapes-head">
+              <strong>和弦质心图形</strong>
+              <button type="button" id="tonnetz-add-custom" class="tools-chip-btn accent">＋ 画布点选自定义</button>
+            </div>
+            <div id="tonnetz-shapes-list" class="tonnetz-shapes-list"></div>
+          </div>
+          <div id="tonnetz-custom-bar" class="tonnetz-custom-bar glass hidden" aria-label="自定义和弦录制栏">
+            <span id="tonnetz-custom-status" class="tonnetz-custom-status">在画布上点选 2 个及以上单音组成和弦</span>
+            <input id="tonnetz-custom-name" type="text" maxlength="18" placeholder="后缀名（如 maj9、7sus4）" spellcheck="false" aria-label="自定义和弦后缀名" />
+            <button type="button" id="tonnetz-custom-save" class="primary-button tools-write-btn" disabled>保存</button>
+            <button type="button" id="tonnetz-custom-cancel" class="tools-chip-btn">取消</button>
+          </div>
+        </div>
+        <footer class="tools-foot">
+          <div id="tonnetz-legend" class="tonnetz-legend"></div>
+          <output id="tonnetz-path" class="tools-readout"></output>
+          <output id="tonnetz-readout" class="tools-readout"></output>
+        </footer>
+      </div>
+
+      <div id="tool-view-spectrum" class="tool-pane hidden">
+        <div class="tools-bar">
+          <select id="spectrum-source" class="tools-select" aria-label="监听源"></select>
+          <select id="spectrum-fft" class="tools-select compact" aria-label="FFT 精度">
+            <option value="2048" selected>2048 pt</option>
+            <option value="4096">4096 pt</option>
+          </select>
+          <button type="button" id="spectrum-peak-hold" class="tools-chip-btn active" aria-pressed="true">峰值保持</button>
+          <button type="button" id="spectrum-clear-peak" class="tools-chip-btn">清除</button>
+          <button type="button" id="spectrum-freeze" class="tools-chip-btn" aria-pressed="false" disabled>冻结</button>
+          <button type="button" id="spectrum-guides" class="tools-chip-btn" aria-pressed="false">音阶线</button>
+          <span class="tools-bar-spacer"></span>
+          <output id="spectrum-readout" class="tools-readout"></output>
+        </div>
+        <div class="tools-canvas-wrap">
+          <canvas id="spectrum-canvas" class="tools-canvas spectrum"></canvas>
+        </div>
+      </div>
     </div>
-  </dialog>
+    <div class="tools-resize-handle" title="拖动调整窗口大小"></div>
+  </section>
 
   <aside id="ai-drawer" class="ai-drawer glass" aria-label="AI 作曲副驾驶">
     <header class="ai-drawer-head">

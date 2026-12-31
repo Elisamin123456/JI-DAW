@@ -23,7 +23,8 @@ export const REVERB_SPACE_LABELS: Record<ReverbSpace, string> = {
 export function eqSettings(track: Pick<Track, 'eq'>): Required<TrackEqSettings> {
   return {
     enabled: track.eq?.enabled !== false,
-    lowCut: limit(track.eq?.lowCut, 20, 20, 400),
+    lowCut: limit(track.eq?.lowCut, 20, 20, 600),
+    highCut: limit(track.eq?.highCut, 20000, 1200, 20000),
     low: limit(track.eq?.low, 0, -18, 18),
     lowFreq: limit(track.eq?.lowFreq, 160, 40, 420),
     mid: limit(track.eq?.mid, 0, -18, 18),
@@ -112,35 +113,136 @@ export function trackTailSeconds(track: Pick<Track, 'delay' | 'reverb'>, bpm = 1
 
 export interface FxPreset {
   id: string
+  group: string
   name: string
   apply: (track: Track) => void
 }
 
 export const FX_PRESETS: readonly FxPreset[] = [
   {
-    id: 'clean-solo', name: '清澈独奏',
+    id: 'ji-transparent', group: '纯律与原声', name: '纯律透明',
     apply: track => {
-      track.eq = { enabled: true, lowCut: 85, low: -1.5, lowFreq: 160, mid: 1.5, midFreq: 1850, midQ: 1.1, high: 2.5, highFreq: 6800 }
-      track.compressor = { enabled: true, threshold: -18, ratio: 2.8, attack: .015, release: .18, makeup: 1.5 }
-      track.drive = { enabled: false, amount: .18, tone: 8200, mix: .35 }
-      track.delay = { enabled: true, sync: true, division: '1/8d', timeMs: 360, feedback: .24, damping: 4600, pingPong: true, mix: .16 }
-      track.reverb = { enabled: true, space: 'chamber', preDelay: .022, damping: 6200, mix: .18, decay: 1.8 }
+      track.eq = { enabled: true, lowCut: 45, highCut: 20000, low: 0, lowFreq: 140, mid: -1.5, midFreq: 320, midQ: 1.2, high: 1.2, highFreq: 9500 }
+      track.compressor = { enabled: false, threshold: -20, ratio: 2, attack: .025, release: .22, makeup: 0 }
+      track.drive = { enabled: false, amount: .1, tone: 9000, mix: .2 }
+      track.delay = { enabled: false, sync: true, division: '1/4', timeMs: 480, feedback: .18, damping: 5400, pingPong: true, mix: .1 }
+      track.reverb = { enabled: true, space: 'chamber', preDelay: .02, damping: 6800, mix: .12, decay: 1.5 }
     }
   },
   {
-    id: 'ji-hall', name: '纯律音乐厅',
+    id: 'ji-hall', group: '纯律与原声', name: '纯律音乐厅',
     apply: track => {
-      track.eq = { enabled: true, lowCut: 60, low: .5, lowFreq: 150, mid: -1, midFreq: 420, midQ: .9, high: 2, highFreq: 7500 }
-      track.compressor = { enabled: false, threshold: -20, ratio: 2.2, attack: .02, release: .22, makeup: 0 }
-      track.drive = { enabled: false, amount: .15, tone: 7500, mix: .3 }
-      track.delay = { enabled: false, sync: true, division: '1/4', timeMs: 500, feedback: .2, damping: 4200, pingPong: false, mix: .12 }
-      track.reverb = { enabled: true, space: 'hall', preDelay: .035, damping: 5400, mix: .34, decay: 3.2 }
+      track.eq = { enabled: true, lowCut: 55, highCut: 16500, low: .8, lowFreq: 145, mid: -1.5, midFreq: 380, midQ: 1, high: 1.8, highFreq: 7600 }
+      track.compressor = { enabled: false, threshold: -20, ratio: 2.2, attack: .02, release: .24, makeup: 0 }
+      track.drive = { enabled: false, amount: .12, tone: 7800, mix: .25 }
+      track.delay = { enabled: false, sync: true, division: '1/4', timeMs: 500, feedback: .2, damping: 4400, pingPong: false, mix: .1 }
+      track.reverb = { enabled: true, space: 'hall', preDelay: .034, damping: 5200, mix: .3, decay: 3.1 }
     }
   },
   {
-    id: 'air-shimmer', name: '极光大空间',
+    id: 'clean-solo', group: '纯律与原声', name: '清澈独奏',
     apply: track => {
-      track.eq = { enabled: true, lowCut: 110, low: -2, lowFreq: 170, mid: 0, midFreq: 1200, midQ: .85, high: 4, highFreq: 6200 }
+      track.eq = { enabled: true, lowCut: 85, highCut: 18000, low: -1.5, lowFreq: 160, mid: 1.5, midFreq: 1850, midQ: 1.15, high: 2.2, highFreq: 6800 }
+      track.compressor = { enabled: true, threshold: -18, ratio: 2.6, attack: .016, release: .18, makeup: 1.5 }
+      track.drive = { enabled: false, amount: .16, tone: 8200, mix: .3 }
+      track.delay = { enabled: true, sync: true, division: '1/8d', timeMs: 360, feedback: .22, damping: 4600, pingPong: true, mix: .14 }
+      track.reverb = { enabled: true, space: 'chamber', preDelay: .024, damping: 6200, mix: .18, decay: 1.8 }
+    }
+  },
+  {
+    id: 'piano-intimate', group: '纯律与原声', name: '近场木质钢琴',
+    apply: track => {
+      track.eq = { enabled: true, lowCut: 42, highCut: 13500, low: 1.8, lowFreq: 125, mid: -2.2, midFreq: 420, midQ: 1.35, high: 1, highFreq: 5400 }
+      track.compressor = { enabled: true, threshold: -21, ratio: 2.4, attack: .024, release: .22, makeup: 1 }
+      track.drive = { enabled: true, amount: .16, tone: 7200, mix: .28 }
+      track.delay = { enabled: false, sync: true, division: '1/8', timeMs: 250, feedback: .16, damping: 3800, pingPong: false, mix: .08 }
+      track.reverb = { enabled: true, space: 'chamber', preDelay: .016, damping: 4800, mix: .16, decay: 1.4 }
+    }
+  },
+  {
+    id: 'lead-presence', group: '旋律与合成器', name: '穿透主音',
+    apply: track => {
+      track.eq = { enabled: true, lowCut: 120, highCut: 15000, low: -2, lowFreq: 180, mid: 2.8, midFreq: 2600, midQ: 1.3, high: 1.8, highFreq: 7200 }
+      track.compressor = { enabled: true, threshold: -16, ratio: 3.8, attack: .009, release: .14, makeup: 2 }
+      track.drive = { enabled: true, amount: .22, tone: 8600, mix: .32 }
+      track.delay = { enabled: true, sync: true, division: '1/8d', timeMs: 360, feedback: .26, damping: 4200, pingPong: true, mix: .18 }
+      track.reverb = { enabled: true, space: 'plate', preDelay: .022, damping: 5600, mix: .16, decay: 1.7 }
+    }
+  },
+  {
+    id: 'pc98-fm-polish', group: '旋律与合成器', name: 'PC-98 / FM 润色',
+    apply: track => {
+      track.eq = { enabled: true, lowCut: 90, highCut: 11200, low: 2, lowFreq: 240, mid: -2, midFreq: 3100, midQ: 1.6, high: -1.5, highFreq: 7000 }
+      track.compressor = { enabled: true, threshold: -19, ratio: 3, attack: .012, release: .16, makeup: 1.5 }
+      track.drive = { enabled: true, amount: .26, tone: 6400, mix: .42 }
+      track.delay = { enabled: true, sync: true, division: '1/8', timeMs: 250, feedback: .2, damping: 3800, pingPong: true, mix: .12 }
+      track.reverb = { enabled: true, space: 'plate', preDelay: .014, damping: 4800, mix: .15, decay: 1.3 }
+    }
+  },
+  {
+    id: 'synth-pluck', group: '旋律与合成器', name: '紧凑拨弦',
+    apply: track => {
+      track.eq = { enabled: true, lowCut: 110, highCut: 16000, low: -1.5, lowFreq: 170, mid: 2, midFreq: 1450, midQ: 1.25, high: 2.5, highFreq: 6400 }
+      track.compressor = { enabled: true, threshold: -17, ratio: 3.4, attack: .018, release: .12, makeup: 1.5 }
+      track.drive = { enabled: false, amount: .18, tone: 7600, mix: .3 }
+      track.delay = { enabled: true, sync: true, division: '1/16', timeMs: 125, feedback: .28, damping: 5000, pingPong: true, mix: .18 }
+      track.reverb = { enabled: true, space: 'chamber', preDelay: .012, damping: 5800, mix: .12, decay: 1.1 }
+    }
+  },
+  {
+    id: 'bass-tight', group: '低音与鼓组', name: '紧实低音',
+    apply: track => {
+      track.eq = { enabled: true, lowCut: 32, highCut: 4800, low: 2.8, lowFreq: 85, mid: -2.5, midFreq: 360, midQ: 1.3, high: 1.5, highFreq: 2400 }
+      track.compressor = { enabled: true, threshold: -20, ratio: 4.5, attack: .014, release: .14, makeup: 2.5 }
+      track.drive = { enabled: true, amount: .28, tone: 3400, mix: .38 }
+      track.delay = { enabled: false, sync: true, division: '1/8', timeMs: 250, feedback: .15, damping: 2400, pingPong: false, mix: 0 }
+      track.reverb = { enabled: false, space: 'chamber', preDelay: .01, damping: 3000, mix: 0, decay: .8 }
+    }
+  },
+  {
+    id: 'bass-sub-warm', group: '低音与鼓组', name: '暖厚深低音',
+    apply: track => {
+      track.eq = { enabled: true, lowCut: 28, highCut: 1900, low: 3.5, lowFreq: 75, mid: -2, midFreq: 280, midQ: 1.1, high: -3, highFreq: 2200 }
+      track.compressor = { enabled: true, threshold: -22, ratio: 5, attack: .018, release: .16, makeup: 3 }
+      track.drive = { enabled: true, amount: .34, tone: 2200, mix: .45 }
+      track.delay = { enabled: false, sync: true, division: '1/4', timeMs: 500, feedback: .1, damping: 1800, pingPong: false, mix: 0 }
+      track.reverb = { enabled: false, space: 'chamber', preDelay: .01, damping: 2200, mix: 0, decay: .6 }
+    }
+  },
+  {
+    id: 'drum-punch', group: '低音与鼓组', name: '鼓组冲击',
+    apply: track => {
+      track.eq = { enabled: true, lowCut: 36, highCut: 16800, low: 2.5, lowFreq: 95, mid: -3, midFreq: 380, midQ: 1.4, high: 2.8, highFreq: 7800 }
+      track.compressor = { enabled: true, threshold: -16, ratio: 4, attack: .028, release: .11, makeup: 2.5 }
+      track.drive = { enabled: true, amount: .24, tone: 8200, mix: .32 }
+      track.delay = { enabled: false, sync: true, division: '1/8', timeMs: 250, feedback: .12, damping: 4200, pingPong: false, mix: 0 }
+      track.reverb = { enabled: true, space: 'plate', preDelay: .012, damping: 5400, mix: .09, decay: .9 }
+    }
+  },
+  {
+    id: 'drum-room', group: '低音与鼓组', name: '自然鼓房',
+    apply: track => {
+      track.eq = { enabled: true, lowCut: 40, highCut: 14000, low: 1.5, lowFreq: 105, mid: -1.5, midFreq: 480, midQ: 1, high: 1.5, highFreq: 6200 }
+      track.compressor = { enabled: true, threshold: -19, ratio: 3.2, attack: .02, release: .15, makeup: 2 }
+      track.drive = { enabled: true, amount: .2, tone: 6800, mix: .28 }
+      track.delay = { enabled: false, sync: true, division: '1/8', timeMs: 250, feedback: .12, damping: 3800, pingPong: false, mix: 0 }
+      track.reverb = { enabled: true, space: 'chamber', preDelay: .014, damping: 4600, mix: .18, decay: 1.2 }
+    }
+  },
+  {
+    id: 'pad-velvet', group: '铺底与空间', name: '丝绒铺底',
+    apply: track => {
+      track.eq = { enabled: true, lowCut: 140, highCut: 8600, low: -1.5, lowFreq: 190, mid: -2, midFreq: 620, midQ: .9, high: 1, highFreq: 5200 }
+      track.compressor = { enabled: true, threshold: -22, ratio: 2.4, attack: .035, release: .32, makeup: 1 }
+      track.drive = { enabled: false, amount: .14, tone: 5800, mix: .25 }
+      track.delay = { enabled: true, sync: true, division: '1/4d', timeMs: 720, feedback: .3, damping: 3600, pingPong: true, mix: .16 }
+      track.reverb = { enabled: true, space: 'hall', preDelay: .042, damping: 4400, mix: .38, decay: 3.8 }
+    }
+  },
+  {
+    id: 'air-shimmer', group: '铺底与空间', name: '极光大空间',
+    apply: track => {
+      track.eq = { enabled: true, lowCut: 110, highCut: 19000, low: -2, lowFreq: 170, mid: 0, midFreq: 1200, midQ: .85, high: 4, highFreq: 6200 }
       track.compressor = { enabled: false, threshold: -18, ratio: 2.5, attack: .02, release: .25, makeup: 0 }
       track.drive = { enabled: false, amount: .12, tone: 9000, mix: .25 }
       track.delay = { enabled: true, sync: true, division: '1/4', timeMs: 480, feedback: .36, damping: 6200, pingPong: true, mix: .22 }
@@ -148,19 +250,39 @@ export const FX_PRESETS: readonly FxPreset[] = [
     }
   },
   {
-    id: 'tape-warmth', name: '模拟磁带暖色',
+    id: 'tape-warmth', group: '复古与创意', name: '模拟磁带',
     apply: track => {
-      track.eq = { enabled: true, lowCut: 45, low: 2.5, lowFreq: 130, mid: 1, midFreq: 820, midQ: .7, high: -2.5, highFreq: 5600 }
+      track.eq = { enabled: true, lowCut: 45, highCut: 9800, low: 2.2, lowFreq: 130, mid: 1, midFreq: 820, midQ: .75, high: -2, highFreq: 5200 }
       track.compressor = { enabled: true, threshold: -20, ratio: 3.6, attack: .018, release: .22, makeup: 2 }
-      track.drive = { enabled: true, amount: .45, tone: 5400, mix: .65 }
-      track.delay = { enabled: true, sync: true, division: '1/8', timeMs: 250, feedback: .28, damping: 3200, pingPong: false, mix: .14 }
-      track.reverb = { enabled: true, space: 'plate', preDelay: .015, damping: 4200, mix: .2, decay: 1.9 }
+      track.drive = { enabled: true, amount: .45, tone: 5400, mix: .62 }
+      track.delay = { enabled: true, sync: true, division: '1/8', timeMs: 250, feedback: .26, damping: 3200, pingPong: false, mix: .14 }
+      track.reverb = { enabled: true, space: 'plate', preDelay: .015, damping: 4200, mix: .18, decay: 1.9 }
     }
   },
   {
-    id: 'reset', name: '干声复位',
+    id: 'lofi-vinyl', group: '复古与创意', name: 'Lo-Fi 复古',
     apply: track => {
-      track.eq = { enabled: true, lowCut: 20, low: 0, lowFreq: 160, mid: 0, midFreq: 1000, midQ: .85, high: 0, highFreq: 6000 }
+      track.eq = { enabled: true, lowCut: 185, highCut: 3600, low: -1.5, lowFreq: 210, mid: 3, midFreq: 780, midQ: 1.1, high: -4, highFreq: 3200 }
+      track.compressor = { enabled: true, threshold: -22, ratio: 4.8, attack: .01, release: .18, makeup: 2.5 }
+      track.drive = { enabled: true, amount: .58, tone: 3200, mix: .72 }
+      track.delay = { enabled: true, sync: true, division: '1/8', timeMs: 260, feedback: .28, damping: 2200, pingPong: false, mix: .16 }
+      track.reverb = { enabled: true, space: 'chamber', preDelay: .01, damping: 2600, mix: .2, decay: 1.3 }
+    }
+  },
+  {
+    id: 'radio-bandpass', group: '复古与创意', name: '电话 / 收音机',
+    apply: track => {
+      track.eq = { enabled: true, lowCut: 380, highCut: 2800, low: -6, lowFreq: 260, mid: 5, midFreq: 1350, midQ: 1.8, high: -6, highFreq: 3400 }
+      track.compressor = { enabled: true, threshold: -26, ratio: 7.5, attack: .005, release: .1, makeup: 4 }
+      track.drive = { enabled: true, amount: .65, tone: 2800, mix: .78 }
+      track.delay = { enabled: false, sync: true, division: '1/8', timeMs: 220, feedback: .15, damping: 2400, pingPong: false, mix: 0 }
+      track.reverb = { enabled: false, space: 'chamber', preDelay: .008, damping: 2800, mix: 0, decay: .6 }
+    }
+  },
+  {
+    id: 'reset', group: '基础', name: '干声复位',
+    apply: track => {
+      track.eq = { enabled: true, lowCut: 20, highCut: 20000, low: 0, lowFreq: 160, mid: 0, midFreq: 1000, midQ: .85, high: 0, highFreq: 6000 }
       track.compressor = { enabled: false, threshold: -18, ratio: 3.5, attack: .012, release: .18, makeup: 0 }
       track.drive = { enabled: false, amount: .28, tone: 7200, mix: .5 }
       track.delay = { enabled: false, sync: true, division: '1/8d', timeMs: 360, feedback: .32, damping: 5200, pingPong: true, mix: .22 }
@@ -176,10 +298,10 @@ export function drumLevel(track: Track, id: DrumVoiceId): number {
 }
 export function levelText(level: number): string { return level <= 0 ? '−∞ dB' : `${(20 * Math.log10(level)).toFixed(1)} dB` }
 
-/** 解析计算 4 段参数化 EQ 在指定频率（Hz）处的总增益（dB），供交互式频响曲线实时绘制。 */
+/** 解析计算参数化 EQ（含高低切与三段参量）在指定频率（Hz）处的总增益（dB），供交互式频响曲线实时绘制。 */
 export function eqResponseDb(eq: Required<TrackEqSettings>, freqHz: number, sampleRate = 48000): number {
   if (!eq.enabled) return 0
-  const biquadDb = (type: 'highpass' | 'lowshelf' | 'peaking' | 'highshelf', f0: number, q: number, gainDb: number) => {
+  const biquadDb = (type: 'highpass' | 'lowpass' | 'lowshelf' | 'peaking' | 'highshelf', f0: number, q: number, gainDb: number) => {
     const w0 = 2 * Math.PI * Math.min(sampleRate * .45, Math.max(10, f0)) / sampleRate
     const cos = Math.cos(w0), sin = Math.sin(w0)
     const A = 10 ** (gainDb / 40)
@@ -187,6 +309,10 @@ export function eqResponseDb(eq: Required<TrackEqSettings>, freqHz: number, samp
     if (type === 'highpass') {
       const alpha = sin / (2 * q)
       b0 = (1 + cos) / 2; b1 = -(1 + cos); b2 = (1 + cos) / 2
+      a0 = 1 + alpha; a1 = -2 * cos; a2 = 1 - alpha
+    } else if (type === 'lowpass') {
+      const alpha = sin / (2 * q)
+      b0 = (1 - cos) / 2; b1 = 1 - cos; b2 = (1 - cos) / 2
       a0 = 1 + alpha; a1 = -2 * cos; a2 = 1 - alpha
     } else if (type === 'peaking') {
       const alpha = sin / (2 * q)
@@ -223,6 +349,7 @@ export function eqResponseDb(eq: Required<TrackEqSettings>, freqHz: number, samp
   if (Math.abs(eq.low) > .01) db += biquadDb('lowshelf', eq.lowFreq, .707, eq.low)
   if (Math.abs(eq.mid) > .01) db += biquadDb('peaking', eq.midFreq, eq.midQ, eq.mid)
   if (Math.abs(eq.high) > .01) db += biquadDb('highshelf', eq.highFreq, .707, eq.high)
+  if (eq.highCut < 19800) db += biquadDb('lowpass', eq.highCut, .707, 0)
   return db
 }
 
@@ -298,6 +425,7 @@ function spaceImpulse(context: BaseAudioContext, space: ReverbSpace, decay: numb
 export interface TrackBus {
   input: GainNode
   lowCut: BiquadFilterNode
+  highCut: BiquadFilterNode
   eq: BiquadFilterNode[]
   comp: DynamicsCompressorNode
   compDry: GainNode
@@ -335,6 +463,8 @@ export function createTrackBus(context: BaseAudioContext, destination: AudioNode
   const input = context.createGain()
   const lowCut = context.createBiquadFilter()
   lowCut.type = 'highpass'; lowCut.Q.value = .707; lowCut.frequency.value = 10
+  const highCut = context.createBiquadFilter()
+  highCut.type = 'lowpass'; highCut.Q.value = .707; highCut.frequency.value = 22000
 
   const eq = (['lowshelf', 'peaking', 'highshelf'] as const).map((type, index) => {
     const filter = context.createBiquadFilter(); filter.type = type
@@ -383,10 +513,10 @@ export function createTrackBus(context: BaseAudioContext, destination: AudioNode
   const gain = context.createGain()
   const panner = context.createStereoPanner()
 
-  // 串联主干：input → lowCut → EQ(3) → Comp(dry/wet) → Drive(dry/wet) → send(Delay, Reverb) + dry → gain → panner → destination
-  input.connect(lowCut); lowCut.connect(eq[0]); eq[0].connect(eq[1]); eq[1].connect(eq[2])
-  eq[2].connect(compDry); compDry.connect(compSum)
-  eq[2].connect(comp); comp.connect(compMakeup); compMakeup.connect(compWet); compWet.connect(compSum)
+  // 串联主干：input → lowCut → EQ(3) → highCut → Comp(dry/wet) → Drive(dry/wet) → send(Delay, Reverb) + dry → gain → panner → destination
+  input.connect(lowCut); lowCut.connect(eq[0]); eq[0].connect(eq[1]); eq[1].connect(eq[2]); eq[2].connect(highCut)
+  highCut.connect(compDry); compDry.connect(compSum)
+  highCut.connect(comp); comp.connect(compMakeup); compMakeup.connect(compWet); compWet.connect(compSum)
 
   compSum.connect(driveDry); driveDry.connect(driveSum)
   compSum.connect(driveShaper); driveShaper.connect(driveTone); driveTone.connect(driveWet); driveWet.connect(driveSum)
@@ -416,7 +546,7 @@ export function createTrackBus(context: BaseAudioContext, destination: AudioNode
   gain.connect(panner)
 
   const nodes: AudioNode[] = [
-    input, lowCut, ...eq, comp, compDry, compWet, compMakeup, compSum,
+    input, lowCut, highCut, ...eq, comp, compDry, compWet, compMakeup, compSum,
     driveShaper, driveTone, driveDry, driveWet, driveSum,
     delayInput, delaySplitter, delayRightIn, delayLeft, delayRight, delayDampL, delayDampR, delayFbLeft, delayFbRight, delayCrossLR, delayCrossRL, delayMerger, delayWet,
     reverbPreDelay, convolver, wet, gain, panner
@@ -437,7 +567,7 @@ export function createTrackBus(context: BaseAudioContext, destination: AudioNode
   }
 
   const bus: TrackBus = {
-    input, lowCut, eq, comp, compDry, compWet, compMakeup, compSum,
+    input, lowCut, highCut, eq, comp, compDry, compWet, compMakeup, compSum,
     driveShaper, driveTone, driveDry, driveWet, driveSum,
     delayRightIn, delayLeft, delayRight, delayFbLeft, delayFbRight, delayCrossLR, delayCrossRL, delayDampL, delayDampR, delayWet,
     reverbPreDelay, convolver, wet, gain, panner, analyser, meterBuffer, nodes,
@@ -458,12 +588,13 @@ export function updateTrackBus(context: BaseAudioContext, bus: TrackBus, track: 
   set(bus.gain.gain, silent ? 0 : limit(track.volume, .8, 0, 1.25))
   set(bus.panner.pan, limit(track.pan, 0, -1, 1))
 
-  // 4-Band Parametric EQ
+  // Parametric EQ (HPF + Low/Mid/High + LPF)
   const eq = eqSettings(track)
   set(bus.lowCut.frequency, eq.enabled && eq.lowCut > 22 ? eq.lowCut : 10)
   set(bus.eq[0].frequency, eq.lowFreq); set(bus.eq[0].gain, eq.enabled ? eq.low : 0)
   set(bus.eq[1].frequency, eq.midFreq); set(bus.eq[1].Q, eq.midQ); set(bus.eq[1].gain, eq.enabled ? eq.mid : 0)
   set(bus.eq[2].frequency, eq.highFreq); set(bus.eq[2].gain, eq.enabled ? eq.high : 0)
+  set(bus.highCut.frequency, eq.enabled && eq.highCut < 19800 ? eq.highCut : Math.min(22000, context.sampleRate * .48))
 
   // Dynamics Compressor
   const comp = compressorSettings(track)

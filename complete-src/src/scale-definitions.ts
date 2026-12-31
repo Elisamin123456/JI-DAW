@@ -1,6 +1,6 @@
 import { parseRatio, primeFactors } from './ratio'
-import { meter } from './timing'
-import { jiPresetIntervals, LEGACY_PITCH_RATIOS, nearestTunedFrequency, PITCH_MODES, tuningTonicFrequency } from './tuning'
+import { meter, parseSignature, projectTotalBeats } from './timing'
+import { nearestTunedFrequency, tuningTonicFrequency } from './tuning'
 import type { JiProject, RatioSpec, ScaleDefinition, ScaleDegreeNode } from './types'
 
 export interface ResolvedScaleNode extends ScaleDegreeNode {
@@ -48,14 +48,6 @@ export function buildScaleNodesFromRatios(ratios: ReadonlyArray<readonly [number
   return nodes
 }
 
-function modePreset(id: string, name: string): ScalePresetMeta {
-  return {
-    id, name,
-    buildNodes: () => buildScaleNodesFromRatios(PITCH_MODES[id].map(index =>
-      id === 'locrian' && index === 6 ? [64, 45] : LEGACY_PITCH_RATIOS[index]))
-  }
-}
-
 export const SCALE_PRESETS: readonly ScalePresetMeta[] = [
   {
     id: 'ionian', name: '纯律自然大调',
@@ -66,15 +58,90 @@ export const SCALE_PRESETS: readonly ScalePresetMeta[] = [
       child('b', 'g', 5, 4), child('d', 'g', 3, 2)
     ]
   },
-  modePreset('aeolian', '纯律自然小调'),
-  modePreset('dorian', '多利亚调式'),
-  modePreset('phrygian', '弗里吉亚调式'),
-  modePreset('lydian', '利底亚调式'),
-  modePreset('mixolydian', '混合利底亚调式'),
-  modePreset('locrian', '洛克里亚调式'),
-  modePreset('major-pentatonic', '大调五声音阶'),
-  modePreset('minor-pentatonic', '小调五声音阶'),
-  modePreset('chromatic', '十二音纯律'),
+  {
+    id: 'aeolian', name: '纯律自然小调',
+    buildNodes: () => [
+      { id: 'root' },
+      child('iv', 'root', 3, 2, 'down'), child('b6', 'iv', 6, 5),
+      child('b3', 'root', 6, 5), child('v', 'root', 3, 2),
+      child('b7', 'v', 6, 5), child('ii', 'v', 3, 2)
+    ]
+  },
+  {
+    id: 'dorian', name: '多利亚调式',
+    buildNodes: () => [
+      { id: 'root' },
+      child('iv', 'root', 3, 2, 'down'), child('vi', 'iv', 5, 4),
+      child('b3', 'root', 6, 5), child('v', 'root', 3, 2),
+      child('b7', 'v', 6, 5), child('ii', 'v', 3, 2)
+    ]
+  },
+  {
+    id: 'phrygian', name: '弗里吉亚调式',
+    buildNodes: () => [
+      { id: 'root' },
+      child('iv', 'root', 3, 2, 'down'), child('b2', 'iv', 5, 4, 'down'), child('b6', 'iv', 6, 5),
+      child('b3', 'root', 6, 5), child('v', 'root', 3, 2),
+      child('b7', 'v', 6, 5)
+    ]
+  },
+  {
+    id: 'lydian', name: '利底亚调式',
+    buildNodes: () => [
+      { id: 'root' },
+      child('vi', 'root', 6, 5, 'down'),
+      child('iii', 'root', 5, 4), child('v', 'root', 3, 2),
+      child('vii', 'v', 5, 4), child('ii', 'v', 3, 2),
+      child('s4', 'ii', 5, 4)
+    ]
+  },
+  {
+    id: 'mixolydian', name: '混合利底亚调式',
+    buildNodes: () => [
+      { id: 'root' },
+      child('iv', 'root', 3, 2, 'down'), child('vi', 'iv', 5, 4),
+      child('iii', 'root', 5, 4), child('v', 'root', 3, 2),
+      child('b7', 'v', 6, 5), child('ii', 'v', 3, 2)
+    ]
+  },
+  {
+    id: 'locrian', name: '洛克里亚调式',
+    buildNodes: () => [
+      { id: 'root' },
+      child('iv', 'root', 3, 2, 'down'), child('b2', 'iv', 5, 4, 'down'), child('b5', 'b2', 3, 2, 'down'),
+      child('b6', 'iv', 6, 5),
+      child('b3', 'root', 6, 5), child('b7', 'b3', 3, 2)
+    ]
+  },
+  {
+    id: 'major-pentatonic', name: '大调五声音阶',
+    buildNodes: () => [
+      { id: 'root' },
+      child('vi', 'root', 6, 5, 'down'),
+      child('iii', 'root', 5, 4), child('v', 'root', 3, 2),
+      child('ii', 'v', 3, 2)
+    ]
+  },
+  {
+    id: 'minor-pentatonic', name: '小调五声音阶',
+    buildNodes: () => [
+      { id: 'root' },
+      child('iv', 'root', 3, 2, 'down'),
+      child('b3', 'root', 6, 5), child('v', 'root', 3, 2),
+      child('b7', 'v', 6, 5)
+    ]
+  },
+  {
+    id: 'chromatic', name: '十二音纯律',
+    buildNodes: () => [
+      { id: 'root' },
+      child('iv', 'root', 3, 2, 'down'), child('b2', 'iv', 5, 4, 'down'), child('b6', 'iv', 6, 5),
+      child('vi', 'root', 6, 5, 'down'),
+      child('b3', 'root', 6, 5), child('v', 'root', 3, 2), child('iii', 'v', 6, 5, 'down'),
+      child('b7', 'v', 6, 5), child('ii', 'v', 3, 2), child('vii', 'ii', 6, 5, 'down'),
+      child('s4', 'ii', 5, 4)
+    ]
+  },
   {
     id: 'pythagorean-major', name: '毕达哥拉斯大调',
     buildNodes: () => [
@@ -85,9 +152,14 @@ export const SCALE_PRESETS: readonly ScalePresetMeta[] = [
   },
   {
     id: 'septimal-ji', name: '七限纯律',
-    buildNodes: () => buildScaleNodesFromRatios(jiPresetIntervals({
-      jiPreset: 'septimal-ji', pitchMode: 'chromatic', pitchTonic: 0, pitchRatios: []
-    }).map(({ numerator, denominator }) => [numerator, denominator]))
+    buildNodes: () => [
+      { id: 'root' },
+      child('iv', 'root', 3, 2, 'down'), child('b2', 'iv', 5, 4, 'down'), child('b6', 'iv', 6, 5),
+      child('vi', 'root', 6, 5, 'down'),
+      child('s3', 'iv', 7, 4), child('iii', 'root', 5, 4), child('s5', 'b6', 7, 4),
+      child('v', 'root', 3, 2), child('s7', 'root', 7, 4),
+      child('vii', 'v', 5, 4), child('ii', 'v', 3, 2)
+    ]
   }
 ]
 
@@ -139,14 +211,42 @@ function rootedTree(raw: unknown) {
 }
 
 function normalizeDefinition(raw: Record<string, unknown>): ScaleDefinition {
+  const kind = raw.kind === 'meter' ? 'meter' : raw.kind === 'tempo' ? 'tempo' : 'scale'
   const name = cleanText(raw.name), presetId = cleanText(raw.presetId)
-  const { bar, tonicHz } = raw
+  const { bar, beat, labelOffsetY, tonicHz, signature, bpm } = raw
+  const safeBar = typeof bar === 'number' && Number.isSafeInteger(Math.round(bar)) ? Math.max(1, Math.round(bar)) : 1
+  const safeBeat = typeof beat === 'number' && Number.isFinite(beat) && beat >= 0 ? Math.round(beat * 1e6) / 1e6 : undefined
+  const safeOffsetY = typeof labelOffsetY === 'number' && Number.isFinite(labelOffsetY) ? Math.round(labelOffsetY * 100) / 100 : undefined
+  if (kind === 'meter') {
+    const parsed = parseSignature(signature)
+    const sigText = parsed ? `${parsed.numerator}/${parsed.denominator}` : '4/4'
+    const definition: ScaleDefinition = {
+      id: cleanText(raw.id), kind: 'meter', bar: safeBar, signature: sigText, nodes: []
+    }
+    if (safeBeat !== undefined) definition.beat = safeBeat
+    if (safeOffsetY) definition.labelOffsetY = safeOffsetY
+    if (name) definition.name = name
+    return definition
+  }
+  if (kind === 'tempo') {
+    const rawBpm = Number(bpm)
+    const safeBpm = Number.isFinite(rawBpm) ? Math.min(400, Math.max(20, Math.round(rawBpm * 100) / 100)) : 120
+    const definition: ScaleDefinition = {
+      id: cleanText(raw.id), kind: 'tempo', bar: safeBar, bpm: safeBpm, nodes: []
+    }
+    if (safeBeat !== undefined) definition.beat = safeBeat
+    if (safeOffsetY) definition.labelOffsetY = safeOffsetY
+    if (name) definition.name = name
+    return definition
+  }
   const nodes = raw.nodes === undefined && presetId ? buildPresetScaleNodes(presetId) : rootedTree(raw.nodes).nodes
   const definition: ScaleDefinition = {
     id: cleanText(raw.id), kind: 'scale',
-    bar: typeof bar === 'number' && Number.isSafeInteger(Math.round(bar)) ? Math.max(1, Math.round(bar)) : 1,
+    bar: safeBar,
     nodes: nodes.length ? nodes : [{ id: 'tonic' }]
   }
+  if (safeBeat !== undefined) definition.beat = safeBeat
+  if (safeOffsetY) definition.labelOffsetY = safeOffsetY
   if (name) definition.name = name
   if (presetId) definition.presetId = presetId
   if (typeof tonicHz === 'number' && tonicHz >= 8 && tonicHz <= 24000) definition.tonicHz = tonicHz
@@ -155,8 +255,13 @@ function normalizeDefinition(raw: Record<string, unknown>): ScaleDefinition {
 
 export function createScaleDefinition(options: {
   id: string
+  kind?: 'scale' | 'meter' | 'tempo'
   bar: number
+  beat?: number
+  labelOffsetY?: number
   name?: string
+  signature?: string
+  bpm?: number
   tonicHz?: number
   presetId?: string
   nodes?: ScaleDegreeNode[]
@@ -168,11 +273,15 @@ export function sanitizeScaleDefinitions(raw: unknown): ScaleDefinition[] {
   if (!Array.isArray(raw)) return []
   const definitions: ScaleDefinition[] = []
   for (const item of raw) {
-    if (!isRecord(item) || item.kind !== 'scale' || !cleanText(item.id)
-      || typeof item.bar !== 'number' || !Number.isSafeInteger(item.bar) || item.bar < 1) continue
+    if (!isRecord(item) || (item.kind !== 'scale' && item.kind !== 'meter' && item.kind !== 'tempo') || !cleanText(item.id)) continue
+    const hasBar = typeof item.bar === 'number' && Number.isSafeInteger(item.bar) && item.bar >= 1
+    const hasBeat = typeof item.beat === 'number' && Number.isFinite(item.beat) && item.beat >= 0
+    if (!hasBar && !hasBeat) continue
+    if (item.kind === 'meter' && !parseSignature(item.signature)) continue
+    if (item.kind === 'tempo' && (!Number.isFinite(Number(item.bpm)) || Number(item.bpm) < 20 || Number(item.bpm) > 400)) continue
     definitions.push(normalizeDefinition(item))
   }
-  return definitions.sort((a, b) => a.bar - b.bar)
+  return definitions.sort((a, b) => (a.beat ?? (a.bar - 1) * 4) - (b.beat ?? (b.bar - 1) * 4) || a.bar - b.bar)
 }
 
 interface ExactRatio {
@@ -246,19 +355,79 @@ export function resolveScaleNodes(nodes: readonly ScaleDegreeNode[], tonicHz: nu
   return resolveTree(nodes, tonicHz).map(entry => entry.resolved)
 }
 
-export function effectiveScaleDefinitions(project: Pick<JiProject, 'scaleDefinitions'>): ScaleDefinition[] {
-  const byBar = new Map<number, ScaleDefinition>()
-  for (const definition of project.scaleDefinitions ?? []) byBar.set(definition.bar, definition)
-  return [...byBar.values()].sort((a, b) => a.bar - b.bar)
+export function definitionStartBeat(
+  definition: Pick<ScaleDefinition, 'bar' | 'beat'>,
+  project: Pick<JiProject, 'signature'>
+): number {
+  if (typeof definition.beat === 'number' && Number.isFinite(definition.beat) && definition.beat >= 0) {
+    return definition.beat
+  }
+  return Math.max(0, (definition.bar - 1) * meter(project.signature).barLength)
+}
+
+function definitionPositionKey(definition: ScaleDefinition, barLength: number): number {
+  const beat = typeof definition.beat === 'number' && Number.isFinite(definition.beat) && definition.beat >= 0
+    ? definition.beat
+    : Math.max(0, (definition.bar - 1) * barLength)
+  return Math.round(beat * 1e6) / 1e6
+}
+
+export function effectiveScaleDefinitions(
+  project: Pick<JiProject, 'scaleDefinitions'> & Partial<Pick<JiProject, 'signature'>>
+): ScaleDefinition[] {
+  const barLength = meter(project.signature ?? '4/4').barLength
+  const byPos = new Map<number, ScaleDefinition>()
+  for (const definition of project.scaleDefinitions ?? []) {
+    if (definition.kind !== 'scale') continue
+    byPos.set(definitionPositionKey(definition, barLength), definition)
+  }
+  return [...byPos.entries()].sort((a, b) => a[0] - b[0]).map(([, definition]) => definition)
+}
+
+export function effectiveMeterDefinitions(
+  project: Pick<JiProject, 'scaleDefinitions'> & Partial<Pick<JiProject, 'signature'>>
+): ScaleDefinition[] {
+  const barLength = meter(project.signature ?? '4/4').barLength
+  const byPos = new Map<number, ScaleDefinition>()
+  for (const definition of project.scaleDefinitions ?? []) {
+    if (definition.kind !== 'meter') continue
+    byPos.set(definitionPositionKey(definition, barLength), definition)
+  }
+  return [...byPos.entries()].sort((a, b) => a[0] - b[0]).map(([, definition]) => definition)
+}
+
+export function effectiveTempoDefinitions(
+  project: Pick<JiProject, 'scaleDefinitions'> & Partial<Pick<JiProject, 'signature'>>
+): ScaleDefinition[] {
+  const barLength = meter(project.signature ?? '4/4').barLength
+  const byPos = new Map<number, ScaleDefinition>()
+  for (const definition of project.scaleDefinitions ?? []) {
+    if (definition.kind !== 'tempo') continue
+    byPos.set(definitionPositionKey(definition, barLength), definition)
+  }
+  return [...byPos.entries()].sort((a, b) => a[0] - b[0]).map(([, definition]) => definition)
+}
+
+export function effectiveAllDefinitions(
+  project: Pick<JiProject, 'scaleDefinitions'> & Partial<Pick<JiProject, 'signature'>>
+): ScaleDefinition[] {
+  const barLength = meter(project.signature ?? '4/4').barLength
+  return [...effectiveScaleDefinitions(project), ...effectiveMeterDefinitions(project), ...effectiveTempoDefinitions(project)]
+    .sort((a, b) => definitionPositionKey(a, barLength) - definitionPositionKey(b, barLength))
 }
 
 export function activeScaleDefinitionAtBeat(
   project: Pick<JiProject, 'signature' | 'scaleDefinitions'>, beat: number
 ): ScaleDefinition | null {
-  const { barLength } = meter(project.signature)
   let active: ScaleDefinition | null = null
+  let activeStart = -Infinity
   for (const definition of project.scaleDefinitions ?? []) {
-    if ((definition.bar - 1) * barLength <= beat + 1e-9 && (!active || definition.bar >= active.bar)) active = definition
+    if (definition.kind !== 'scale') continue
+    const start = definitionStartBeat(definition, project)
+    if (start <= beat + 1e-9 && start >= activeStart - 1e-9) {
+      active = definition
+      activeStart = start
+    }
   }
   return active
 }
@@ -266,15 +435,15 @@ export function activeScaleDefinitionAtBeat(
 export function scaleDefinitionSegments(
   project: Pick<JiProject, 'signature' | 'bars' | 'scaleDefinitions'>, leftBeat: number, rightBeat: number
 ): ScaleDefinitionSegment[] {
-  const { barLength } = meter(project.signature)
   const definitions = effectiveScaleDefinitions(project)
   const segments: ScaleDefinitionSegment[] = []
   if (rightBeat < leftBeat) return segments
+  const total = projectTotalBeats(project)
   for (const [index, definition] of definitions.entries()) {
-    const startBeat = (definition.bar - 1) * barLength
+    const startBeat = definitionStartBeat(definition, project)
     if (startBeat > rightBeat) break
     const next = definitions[index + 1]
-    const endBeat = next ? (next.bar - 1) * barLength : Math.max(rightBeat, project.bars * barLength)
+    const endBeat = next ? definitionStartBeat(next, project) : Math.max(rightBeat, total)
     if (endBeat >= leftBeat) segments.push({ startBeat, endBeat, definition })
   }
   return segments

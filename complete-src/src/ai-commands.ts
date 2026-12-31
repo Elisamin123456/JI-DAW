@@ -149,8 +149,8 @@ export function buildAiSystemPrompt(): string {
     `set_tuning(pitchTonic,tuningEdo,harmonize,referenceHz,tuningSystem=[${Object.keys(tuningSystems)}],jiPreset=[${Object.keys(JI_PRESET_NAMES)}],wellPreset=[${Object.keys(WELL_TEMPERAMENT_NAMES)}],regularPreset=[${Object.keys(REGULAR_TEMPERAMENT_NAMES)}])`,
     'beat从0计四分音符。T#/N#或真实ID。ref供$ref引用。缺T取父/根轨或激活轨。比例音默认沿父音起拍/时长/力度。',
     'Shasav同轨无环，ratio为正整数分数，up乘/down除。modify_notes原地改连线，省略沿用，parentId=null解绑保频，noteIds=[]用选区。',
-    `I=synthId[${ids([...SYNTH_INSTRUMENTS, ...DRUM_KITS], ['xen-', 'fc-pulse-', 'classic-'])}]/builtinId[${ids(BUILTIN_INSTRUMENTS, ['vcsl-'])}] drumId=${ids(DRUM_VOICES, ['hat-', 'tom-'])},midi-0…127`,
-    `FX_PRESETS=${ids(FX_PRESETS)} CHORD_PRESETS=${ids(CHORD_PRESETS, ['pyth-', 'just-', 'septimal-'])}`,
+    `I=synthId[${ids([...SYNTH_INSTRUMENTS, ...DRUM_KITS], ['xen-', 'fc-pulse-', 'classic-', 'pure-'])}]/builtinId[${ids(BUILTIN_INSTRUMENTS, ['vcsl-'])}] drumId=${ids(DRUM_VOICES, ['hat-', 'tom-'])},midi-0…127`,
+    `FX_PRESETS=${ids(FX_PRESETS, ['ji-', 'bass-', 'drum-'])} CHORD_PRESETS=${ids(CHORD_PRESETS, ['pyth-', 'just-', 'septimal-'])}`,
     '仅应用户要求改工程时输出一个代码块。讨论或提问直接答。勿用终端或文件工具。summary可选。',
     '```jidaw-actions\n{"actions":[]}\n```'
   ].join('\n')

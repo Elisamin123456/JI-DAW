@@ -1,5 +1,6 @@
 import { indexNoteRelationships, recalculateRatioDescendants } from './note-relationships'
 import { normalizeRatio, parseRatio, primeLimit } from './ratio'
+import { intervalQualityMarker } from './tuning'
 import type { JiNote, RatioSpec, Track } from './types'
 
 export interface ChordPreset {
@@ -139,9 +140,42 @@ export interface ChordGraphResult {
   rootIds: string[]
 }
 
+function primeLimitCost(limit: number): number {
+  if (limit <= 2) return 0
+  if (limit === 3) return 10
+  if (limit === 5) return 22
+  if (limit === 7) return 40
+  if (limit === 11) return 62
+  if (limit === 13) return 84
+  if (limit === 17) return 108
+  if (limit === 19) return 132
+  return 132 + (limit - 19) * 8
+}
+
 /**
- * 将选中的和弦转为自底向上的链式和音图：
- * 最低音作为根音，其余各音依次与紧邻其下的一个音建立向上纯律比值关系并重算音高。
+ * 评估候选和音边的综合复杂度：
+ * - 低质数限优先于高质数限（即使低限带空心圆标记，仍优于高限）；
+ * - 同质数限下，无空心圆标记明显优于有空心圆标记；
+ * - 比值越简（Tenney 高度越低）、与原始音高误差越小越优。
+ */
+function chordEdgeCost(fromHz: number, toHz: number, ratio: RatioSpec, parentDepth: number): number {
+  const actual = toHz >= fromHz ? toHz / fromHz : fromHz / toHz
+  const target = ratio.numerator / ratio.denominator
+  const centError = Math.abs(1200 * Math.log2(actual / target))
+  const limit = primeLimit(ratio)
+  const hasMarker = intervalQualityMarker(ratio) !== null
+  const tenney = Math.log2(Math.max(1, ratio.numerator * ratio.denominator))
+  return primeLimitCost(limit)
+    + (hasMarker ? 10 : 0)
+    + tenney * 2
+    + centError * 0.15
+    + (ratio.direction === 'down' ? 0.35 : 0)
+    + parentDepth * 0.15
+}
+
+/**
+ * 将选中的和弦转为以最低音为根音的最优精简和音图（最小复杂度有向生成树）：
+ * 优先低质数限、无空心圆标记与低复杂度比值，避免密集和弦产生高限复合比值。
  * 若同时选中多个互不重叠的和弦，则按时间重叠自动分组分别生成。
  */
 export function buildChordHarmonicGraph(track: Track, selectedIds: ReadonlySet<string>): ChordGraphResult {
@@ -182,12 +216,34 @@ export function buildChordHarmonicGraph(track: Track, selectedIds: ReadonlySet<s
     delete root.ratio
     delete root.edoPitchOverride
     rootIds.push(root.id)
-    for (let index = 1; index < group.length; index++) {
-      const lower = group[index - 1]
-      const upper = group[index]
-      upper.parentId = lower.id
-      upper.ratio = inferAdjacentIntervalRatio(originalFrequencies[index - 1], originalFrequencies[index])
-      delete upper.edoPitchOverride
+
+    const connected = [0]
+    const remaining = new Set<number>()
+    for (let i = 1; i < group.length; i++) remaining.add(i)
+    const depth = new Array<number>(group.length).fill(0)
+
+    while (remaining.size > 0) {
+      let best: { parentIndex: number; childIndex: number; ratio: RatioSpec; cost: number } | null = null
+      for (const parentIndex of connected) {
+        for (const childIndex of remaining) {
+          const fromHz = originalFrequencies[parentIndex]
+          const toHz = originalFrequencies[childIndex]
+          const unsigned = inferAdjacentIntervalRatio(fromHz, toHz)
+          const ratio: RatioSpec = { ...unsigned, direction: toHz >= fromHz ? 'up' : 'down' }
+          const cost = chordEdgeCost(fromHz, toHz, ratio, depth[parentIndex])
+          if (!best || cost < best.cost - 1e-9) {
+            best = { parentIndex, childIndex, ratio, cost }
+          }
+        }
+      }
+      if (!best) break
+      const child = group[best.childIndex]
+      child.parentId = group[best.parentIndex].id
+      child.ratio = best.ratio
+      delete child.edoPitchOverride
+      connected.push(best.childIndex)
+      remaining.delete(best.childIndex)
+      depth[best.childIndex] = depth[best.parentIndex] + 1
       linkedCount++
     }
   }
